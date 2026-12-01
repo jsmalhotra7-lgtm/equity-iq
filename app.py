@@ -10,7 +10,7 @@ st.set_page_config(page_title="EQUITY IQ", page_icon="📈", layout="wide")
 st.markdown("<style>.block-container{padding-top:1.4rem;max-width:1450px;}[data-testid='stMetric']{background:rgba(120,120,120,.07);padding:14px;border-radius:12px;}</style>", unsafe_allow_html=True)
 
 st.title("📈 EQUITY IQ")
-st.caption("Beginner-friendly & pro share-market guide with live/extended quotes, live demo & AI auto-pilot sandbox")
+st.caption("Risk-first market research, live demo & rules-based sandbox (educational simulation — not financial advice)")
 
 DEFAULT_TICKERS = "NVDA, AAPL, MSFT, GOOGL, META, AMD, MU, INTC, FPH.NZ, AIA.NZ, IFT.NZ, CEN.NZ, MFT.NZ"
 JOURNAL_FILE = "trade_journal.csv"
@@ -50,24 +50,17 @@ def curr_sym(market: str) -> str:
     return "NZ$" if m == "NZ" else ("AU$" if m == "AU" else "US$")
 
 
-def latest_quote(obj: yf.Ticker, fallback: float) -> tuple[float, str]:
+def latest_daily_quote(t_obj: yf.Ticker, hist: pd.DataFrame) -> tuple[float, str]:
+    reg_px = round(float(hist["Close"].iloc[-1]), 2)
+    last_dt = str(pd.to_datetime(hist.iloc[-1]["Date"]).strftime("%Y-%m-%d")) if "Date" in hist.columns else "Latest"
     try:
-        intra = obj.history(period="5d", interval="1m", prepost=True)
-        if not intra.empty:
-            px = float(intra["Close"].dropna().iloc[-1])
-            ts = pd.to_datetime(intra.index[-1]).strftime("%Y-%m-%d %H:%M")
-            return round(px, 2), f"Live/Ext ({ts})"
+        fi = getattr(t_obj, "fast_info", None)
+        lp = fi.get("lastPrice") if hasattr(fi, "get") else getattr(fi, "last_price", None)
+        if lp is not None and float(lp) > 0:
+            return round(float(lp), 2), f"Market Feed ({last_dt})"
     except Exception:
         pass
-    try:
-        info = obj.info or {}
-        for k, lbl in [("postMarketPrice", "After-Hours"), ("preMarketPrice", "Pre-Market"), ("currentPrice", "Live"), ("regularMarketPrice", "Regular")]:
-            v = info.get(k)
-            if v is not None and float(v) > 0:
-                return round(float(v), 2), lbl
-    except Exception:
-        pass
-    return round(fallback, 2), "Daily Close"
+    return reg_px, f"Daily Close ({last_dt})"
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -86,7 +79,7 @@ def fetch_history(ticker_list: list[str], period: str = "1y") -> tuple[pd.DataFr
         clean = s.replace(".NZ", "").replace(".AX", "")
         mkt = infer_market(s)
         reg_px = round(float(hist["Close"].iloc[-1]), 2)
-        live_px, tag = latest_quote(t_obj, reg_px)
+        live_px, tag = latest_daily_quote(t_obj, hist.rename(columns={dcol: "Date"}))
         meta[clean] = {"yahoo": s, "market": mkt, "curr": curr_sym(mkt), "reg": reg_px, "live": live_px, "tag": tag}
         for i, r in hist.iterrows():
             val = live_px if i == len(hist) - 1 else round(float(r["Close"]), 2)
@@ -201,14 +194,21 @@ def build_plan(hist: pd.DataFrame, row: pd.Series, comp: dict, curr: str, cap: f
     return {"stance": stance, "timing": timing, "score": score, "buy_lo": buy_lo, "buy_hi": buy_hi, "mid": mid, "stop": stop, "sell_lo": t_lo, "sell_hi": t_hi, "shares": shs, "rr": rr, "notes": notes, "flags": flags}
 
 
-def run_ai_autopilot_step(latest_df: pd.DataFrame, indicators_df: pd.DataFrame, log_df: pd.DataFrame, allocated_budget: float, max_per_trade_pct: float = 20.0) -> tuple[pd.DataFrame, list[str]]:
-    """Simulate one AI Auto-Pilot cycle against live prices: close hit stops/targets, then consider top-scoring setups."""
+def run_rule_engine_step(
+    latest_df: pd.DataFrame,
+    indicators_df: pd.DataFrame,
+    log_df: pd.DataFrame,
+    allocated_budget: float,
+    max_per_trade_pct: float = 20.0,
+    max_open_positions: int = 3,
+    max_realized_loss_pct: float = 5.0,
+) -> tuple[pd.DataFrame, list[str]]:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     px_map = latest_df.set_index("symbol")["close"].to_dict()
     actions_msg = []
 
-    # Track currently open AI positions from log
     open_positions = {}
+    realized_pnl = 0.0
     for _, r in log_df.iterrows():
         sym = str(r.get("symbol", "")).upper().strip()
         act = str(r.get("action", "")).upper().strip()
@@ -216,33 +216,47 @@ def run_ai_autopilot_step(latest_df: pd.DataFrame, indicators_df: pd.DataFrame, 
         px = float(r.get("price", 0) or 0)
         stp = float(r.get("stop_loss", 0) or 0)
         tgt = float(r.get("target_price", 0) or 0)
+        pnl_v = float(r.get("pnl", 0) or 0)
         if act == "AUTO_BUY" and shs > 0 and px > 0:
             open_positions[sym] = {"shares": shs, "entry": px, "stop": stp, "target": tgt}
-        elif act in ("AUTO_SELL_STOP", "AUTO_SELL_TARGET") and sym in open_positions:
-            del open_positions[sym]
+        elif act in ("AUTO_SELL_STOP", "AUTO_SELL_TARGET"):
+            realized_pnl += pnl_v
+            if sym in open_positions:
+                del open_positions[sym]
 
-    # 1. Check existing open AI positions against live prices
+    # 1. Always check exits first so stops/targets can protect capital
     for sym, pos in list(open_positions.items()):
         cur_px = float(px_map.get(sym, pos["entry"]))
         if pos["stop"] > 0 and cur_px <= pos["stop"]:
             pnl = round((cur_px - pos["entry"]) * pos["shares"], 2)
-            new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_SELL_STOP", "symbol": sym, "shares": pos["shares"], "price": cur_px, "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl, "reason": f"Live price {cur_px:.2f} hit safety stop {pos['stop']:.2f}"}])
+            realized_pnl += pnl
+            new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_SELL_STOP", "symbol": sym, "shares": pos["shares"], "price": cur_px, "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl, "reason": f"Price {cur_px:.2f} hit stop {pos['stop']:.2f}"}])
             log_df = pd.concat([log_df, new_r], ignore_index=True)
             del open_positions[sym]
-            actions_msg.append(f"🛑 Closed {sym} at stop {cur_px:.2f} (P&L: {pnl:+.2f})")
+            actions_msg.append(f"🛑 Exited {sym} at stop {cur_px:.2f} (Realized P&L: {pnl:+.2f})")
         elif pos["target"] > 0 and cur_px >= pos["target"]:
             pnl = round((cur_px - pos["entry"]) * pos["shares"], 2)
-            new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_SELL_TARGET", "symbol": sym, "shares": pos["shares"], "price": cur_px, "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl, "reason": f"Live price {cur_px:.2f} reached target {pos['target']:.2f}"}])
+            realized_pnl += pnl
+            new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_SELL_TARGET", "symbol": sym, "shares": pos["shares"], "price": cur_px, "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl, "reason": f"Price {cur_px:.2f} hit target {pos['target']:.2f}"}])
             log_df = pd.concat([log_df, new_r], ignore_index=True)
             del open_positions[sym]
-            actions_msg.append(f"🎯 Took profit on {sym} at {cur_px:.2f} (P&L: {pnl:+.2f})")
+            actions_msg.append(f"🎯 Took profit on {sym} at {cur_px:.2f} (Realized P&L: {pnl:+.2f})")
 
-    # 2. Calculate remaining AI budget
+    # 2. Circuit breaker on realized drawdown
+    max_loss_limit = -abs(allocated_budget * (max_realized_loss_pct / 100.0))
+    if realized_pnl <= max_loss_limit:
+        actions_msg.append(f"🔒 Capital Guardrail Triggered: Realized P&L ({realized_pnl:+.2f}) reached max drawdown limit ({max_loss_limit:+.2f}). New entries paused.")
+        return log_df, actions_msg
+
+    if len(open_positions) >= max_open_positions:
+        actions_msg.append(f"🛡️ Position Cap Reached ({len(open_positions)}/{max_open_positions} open). Waiting before opening another trade.")
+        return log_df, actions_msg
+
+    effective_budget = max(0.0, allocated_budget + realized_pnl)
     used_budget = sum(p["shares"] * p["entry"] for p in open_positions.values())
-    free_budget = max(0.0, allocated_budget - used_budget)
-    max_slot = allocated_budget * (max_per_trade_pct / 100.0)
+    free_budget = max(0.0, effective_budget - used_budget)
+    max_slot = effective_budget * (max_per_trade_pct / 100.0)
 
-    # 3. Look for strongest healthy setup not already held
     ranked = latest_df.sort_values("opportunity_score", ascending=False)
     for _, row in ranked.iterrows():
         sym = str(row["symbol"])
@@ -251,7 +265,8 @@ def run_ai_autopilot_step(latest_df: pd.DataFrame, indicators_df: pd.DataFrame, 
         score = int(row["opportunity_score"])
         rsi = float(row["rsi14"]) if pd.notna(row["rsi14"]) else 50.0
         px = float(row["close"])
-        if score >= 75 and rsi < 70 and px > 0 and free_budget >= px:
+        sma50 = float(row["sma50"]) if pd.notna(row["sma50"]) else px
+        if score >= 75 and 40.0 <= rsi < 70.0 and px >= sma50 and px > 0 and free_budget >= px:
             spend = min(free_budget, max_slot)
             shs = int(spend / px)
             if shs >= 1:
@@ -260,13 +275,13 @@ def run_ai_autopilot_step(latest_df: pd.DataFrame, indicators_df: pd.DataFrame, 
                 stop_px = round(max(px * 0.94, px * (1.0 - max(0.03, std20 * 1.8))), 2)
                 risk_per_sh = max(0.05, px - stop_px)
                 tgt_px = round(px + risk_per_sh * 2.2, 2)
-                new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_BUY", "symbol": sym, "shares": shs, "price": px, "stop_loss": stop_px, "target_price": tgt_px, "pnl": 0.0, "reason": f"Score {score}/100, RSI {rsi:.1f}, within AI budget"}])
+                new_r = pd.DataFrame([{"timestamp": now_str, "action": "AUTO_BUY", "symbol": sym, "shares": shs, "price": px, "stop_loss": stop_px, "target_price": tgt_px, "pnl": 0.0, "reason": f"Score {score}/100, RSI {rsi:.1f}, above SMA50, within guardrails"}])
                 log_df = pd.concat([log_df, new_r], ignore_index=True)
-                actions_msg.append(f"🤖 Auto-bought {shs} {sym} @ {px:.2f} (Stop {stop_px:.2f} / Target {tgt_px:.2f})")
+                actions_msg.append(f"🤖 Simulated buy: {shs} {sym} @ {px:.2f} (Stop {stop_px:.2f} / Target {tgt_px:.2f})")
                 break
 
     if not actions_msg:
-        actions_msg.append("⏸️ No new auto-trade triggered—AI waited for a clean ≥75 score setup or budget room.")
+        actions_msg.append("⏸️ No new entry—rules required Score ≥ 75, RSI 40–69, above SMA50, and available budget.")
 
     return log_df, actions_msg
 
@@ -287,12 +302,12 @@ raw, meta = pd.DataFrame(), {}
 if data_mode == "Real Market Data (Auto)":
     t_text = st.sidebar.text_area("Watchlist symbols", value=DEFAULT_TICKERS, height=95)
     period = st.sidebar.selectbox("History window", ["6mo", "1y", "2y"], index=1)
-    if st.sidebar.button("🔄 Refresh / Fetch Real Prices", type="primary"):
+    if st.sidebar.button("🔄 Refresh / Fetch Market Data", type="primary"):
         st.cache_data.clear()
-    with st.spinner("Fetching live & extended-hours prices..."):
+    with st.spinner("Fetching market data..."):
         raw, meta = fetch_history([x.strip() for x in t_text.split(",") if x.strip()], period=period)
     if raw.empty:
-        st.error("Could not fetch real prices right now.")
+        st.error("Could not fetch market data right now.")
         st.stop()
 elif data_mode == "Upload CSV File":
     up = st.sidebar.file_uploader("Upload CSV", type=["csv"])
@@ -317,7 +332,7 @@ if not symbols:
     st.stop()
 
 if mode.startswith("🌱"):
-    st.success("**Safe Investing Rule:** Try the **Live Demo** first before using real money. Always know your **Buy Price**, **Safety Exit (Stop-Loss)**, and **Profit Target**.")
+    st.warning("Educational & practice tool only—not personalised financial advice. Always protect capital with a stop-loss and test in demo before using real money.")
     bt1, bt2, bt3 = st.tabs(["1. Buy / Stop / Sell Guide", "2. Top Ready Shares", "3. Practice Journal"])
 
     with bt1:
@@ -333,13 +348,14 @@ if mode.startswith("🌱"):
         mkt = str(row["market"])
         curr = curr_sym(mkt)
         ysym = meta.get(chosen, {}).get("yahoo", f"{chosen}.NZ" if mkt == "NZ" else chosen)
+        feed_lbl = meta.get(chosen, {}).get("tag", "Market Feed")
 
         comp = fetch_company(ysym)
         plan = build_plan(hist, row, comp, curr=curr)
         h_badge, h_desc = health_badge(comp)
 
         st.markdown(f"### {comp['name']} ({ysym}) — {mkt}")
-        st.caption(f"Sector: {comp['sector']} • Live Price: {curr}{row['close']:.2f}")
+        st.caption(f"Sector: {comp['sector']} • Reference Price: {curr}{row['close']:.2f} ({feed_lbl})")
         for fl in plan["flags"]:
             st.warning(f"🛡️ {fl}")
 
@@ -369,7 +385,7 @@ if mode.startswith("🌱"):
         m4.metric("Target Gain", f"+{curr}{pot_gain:,.2f}")
 
         if cost > 0:
-            st.info(f"If you invest **{curr}{cost:,.2f}** ({shs} shares) with a stop at **{curr}{plan['stop']:.2f}**, max loss is **{curr}{max_loss:,.2f}** and **{curr}{safe_cash:,.2f}** stays protected.")
+            st.info(f"If you allocate **{curr}{cost:,.2f}** ({shs} shares) with a stop at **{curr}{plan['stop']:.2f}**, planned max loss is **{curr}{max_loss:,.2f}** and **{curr}{safe_cash:,.2f}** stays protected (excluding slippage/fees).")
 
         if comp.get("headlines"):
             st.markdown("**Latest Company News**")
@@ -409,7 +425,7 @@ t1, t2, t3, t4, t5, t6, t7 = st.tabs([
     "Risk Calculator",
     "Portfolio Simulator",
     "Trade Journal",
-    "Live Demo & AI Auto-Pilot",
+    "Live Demo & Rule Sandbox",
 ])
 
 with t1:
@@ -439,7 +455,7 @@ with t2:
     curr = curr_sym(mkt)
     ysym = meta.get(chosen, {}).get("yahoo", f"{chosen}.NZ" if mkt == "NZ" else chosen)
     a, b, c, d = st.columns(4)
-    a.metric("Live Price", f"{curr}{row['close']:.2f}")
+    a.metric("Reference Price", f"{curr}{row['close']:.2f}")
     b.metric("RSI (14)", "—" if pd.isna(row["rsi14"]) else f"{row['rsi14']:.1f}")
     c.metric("20d Mom", "—" if pd.isna(row["momentum20"]) else f"{row['momentum20']:.2f}%")
     d.metric("Score", f"{int(row['opportunity_score'])}/100")
@@ -514,6 +530,13 @@ with t5:
     h_df["unrealised_pnl"] = (pd.to_numeric(h_df["units"], errors="coerce") * h_df["current_price"]) - (pd.to_numeric(h_df["units"], errors="coerce") * pd.to_numeric(h_df["average_cost"], errors="coerce"))
     st.dataframe(h_df, width="stretch", hide_index=True)
 
+    # Separate currency totals so US$ and NZ$ never blend together
+    h_calc = h_df.copy()
+    h_calc["curr"] = h_calc["market"].map(curr_sym)
+    for c_code, grp in h_calc.groupby("curr"):
+        tot_pnl = pd.to_numeric(grp["unrealised_pnl"], errors="coerce").sum()
+        st.caption(f"**{c_code} Open Unrealised P&L:** {c_code}{tot_pnl:+,.2f}")
+
 with t6:
     jdf = load_csv_safe(JOURNAL_FILE, JOURNAL_COLS)
     ed = st.data_editor(jdf if not jdf.empty else pd.DataFrame(columns=JOURNAL_COLS), num_rows="dynamic", width="stretch", key="j_ed")
@@ -522,16 +545,16 @@ with t6:
         st.success("Saved to trade_journal.csv!")
 
 with t7:
-    st.subheader("🎮 Live-Price Demo & 🤖 AI Auto-Pilot Sandbox")
+    st.subheader("🎮 Live-Price Demo & 🤖 Rules-Based Auto-Pilot Sandbox")
     st.info(
-        "Simulated testing environment using real/live prices—no broker API or real money is connected. "
-        "Test buying manually at live prices OR allocate a budget and let the AI sandbox run simulated trades."
+        "Simulated sandbox using market prices—no broker API or real money is connected here. "
+        "Use this to test manual discipline vs. strict rules (position cap, stop-loss, profit target, and drawdown circuit breaker) before risking real launch capital."
     )
 
     col_demo, col_ai = st.columns(2)
 
     with col_demo:
-        st.markdown("### 1. Manual Live-Price Demo ('Duty Trading')")
+        st.markdown("### 1. Manual Live-Price Demo")
         d_sym = st.selectbox("Pick share to demo-buy", symbols, key="demo_sym")
         d_row = latest[latest["symbol"] == d_sym].iloc[0]
         d_curr = curr_sym(d_row["market"])
@@ -541,7 +564,7 @@ with t7:
         d_tgt = st.number_input(f"Profit Target ({d_curr})", min_value=0.01, value=round(d_px * 1.10, 2), step=0.1 if d_px < 20 else 0.5, key="d_tgt")
 
         demo_df = load_csv_safe(DEMO_FILE, DEMO_COLS)
-        if st.button("🟢 Execute Live-Price Demo Buy", type="primary"):
+        if st.button("🟢 Execute Demo Buy", type="primary"):
             new_d = pd.DataFrame([{
                 "opened_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "closed_at": "",
@@ -554,31 +577,50 @@ with t7:
                 "target_price": round(d_tgt, 2),
                 "exit_price": np.nan,
                 "pnl": 0.0,
-                "mode_note": f"Manual Live Demo ({d_curr})",
+                "mode_note": f"Manual Demo ({d_curr})",
             }])
             demo_df = pd.concat([demo_df, new_d], ignore_index=True)
             save_csv_safe(demo_df, DEMO_FILE)
-            st.success(f"Demo-bought {d_shs} {d_sym} at live price {d_curr}{d_px:.2f}!")
+            st.success(f"Demo-bought {d_shs} {d_sym} at {d_curr}{d_px:.2f}!")
             st.rerun()
 
     with col_ai:
-        st.markdown("### 2. AI Auto-Pilot Allocation Sandbox")
-        ai_budget = st.number_input("Allocate Demo Budget to AI", min_value=500.0, max_value=100000.0, value=5000.0, step=500.0)
-        ai_cap_pct = st.slider("Max % of AI budget per single stock", 10, 50, 20, 5)
+        st.markdown("### 2. Rules-Based Sandbox Allocation")
+        ai_budget = st.number_input("Allocated Sandbox Budget", min_value=500.0, max_value=100000.0, value=5000.0, step=500.0)
+        ai_cap_pct = st.slider("Max % per single position", 10, 50, 20, 5)
+        max_pos = st.slider("Max simultaneous open positions", 1, 8, 3, 1)
+        max_dd_pct = st.slider("Max realized drawdown circuit breaker (%)", 2.0, 15.0, 5.0, 0.5)
         ai_df = load_csv_safe(AI_FILE, AI_COLS)
 
-        if st.button("🤖 Run AI Auto-Pilot Step Now", type="primary"):
-            ai_df, msgs = run_ai_autopilot_step(latest, indicators, ai_df, ai_budget, ai_cap_pct)
+        if st.button("🤖 Run Rules Step Now", type="primary"):
+            ai_df, msgs = run_rule_engine_step(latest, indicators, ai_df, ai_budget, ai_cap_pct, max_pos, max_dd_pct)
             save_csv_safe(ai_df, AI_FILE)
             for m in msgs:
                 st.write(f"- {m}")
 
-        if not ai_df.empty and st.button("🗑️ Reset AI Sandbox Log"):
+        if not ai_df.empty and st.button("🗑️ Reset Sandbox Log"):
             save_csv_safe(pd.DataFrame(columns=AI_COLS), AI_FILE)
             st.rerun()
 
     st.markdown("---")
-    st.markdown("### Live Demo Positions (Marked to Current Live Price)")
+    st.markdown("### Discipline & Realized Scorecard (Sandbox Log)")
+    if not ai_df.empty:
+        closed_ai = ai_df[ai_df["action"].isin(["AUTO_SELL_STOP", "AUTO_SELL_TARGET"])].copy()
+        closed_ai["pnl_num"] = pd.to_numeric(closed_ai["pnl"], errors="coerce").fillna(0.0)
+        wins = int((closed_ai["pnl_num"] > 0).sum())
+        losses = int((closed_ai["pnl_num"] < 0).sum())
+        tot_closed = wins + losses
+        win_rate = f"{(wins / tot_closed) * 100:.1f}%" if tot_closed > 0 else "N/A"
+        net_realized = float(closed_ai["pnl_num"].sum()) if not closed_ai.empty else 0.0
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Closed Sandbox Trades", f"{tot_closed}")
+        s2.metric("Win Rate", win_rate)
+        s3.metric("Wins / Losses", f"{wins} / {losses}")
+        s4.metric("Net Realized Sandbox P&L", f"{net_realized:+,.2f}")
+    else:
+        st.caption("Run rule steps to build a closed-trade discipline scorecard.")
+
+    st.markdown("### Live Demo Positions")
     demo_df = load_csv_safe(DEMO_FILE, DEMO_COLS)
     if not demo_df.empty:
         px_now = latest.set_index("symbol")["close"].to_dict()
@@ -591,10 +633,10 @@ with t7:
         )
         st.dataframe(d_view, width="stretch", hide_index=True)
     else:
-        st.caption("No manual live-demo positions yet.")
+        st.caption("No manual demo positions yet.")
 
-    st.markdown("### AI Auto-Pilot Decision Log")
+    st.markdown("### Rules Engine Decision Log")
     if not ai_df.empty:
         st.dataframe(ai_df.tail(15), width="stretch", hide_index=True)
     else:
-        st.caption("Click 'Run AI Auto-Pilot Step Now' to let the AI test entries, stops, and targets.")
+        st.caption("Click 'Run Rules Step Now' to test entries, stops, targets, and circuit breakers.")
