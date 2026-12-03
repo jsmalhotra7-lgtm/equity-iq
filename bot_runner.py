@@ -20,7 +20,7 @@ DEFAULT_CONFIG = {
     "enabled": True,                 # False = pause new buys (kill switch)
     "paper_mode": True,              # True = Paper/Sim only, False = Live Alpaca
     "starting_capital_usd": 16000.0, # Starting capital allocation in USD
-    "watchlist": ["INTC", "META"],   # Swing rotation universe
+    "watchlist": ["NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMD", "MU", "INTC", "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"],   # Swing rotation universe
     "max_open_positions": 2,         # Max simultaneous positions
     "max_position_pct": 25.0,        # Max $4,000 per trade on $16,000 capital
     "risk_per_trade_pct": 1.0,       # Max $160 planned loss per stop-out
@@ -89,6 +89,16 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
 
+
+def _days_to_earnings(sym: str):
+    try:
+        cal = yf.Ticker(sym).get_calendar()
+        if isinstance(cal, dict) and "Earnings Date" in cal and cal["Earnings Date"]:
+            ed = pd.to_datetime(cal["Earnings Date"][0]).tz_localize(None)
+            return int((ed - pd.Timestamp.utcnow().tz_localize(None)).days)
+    except Exception:
+        pass
+    return None
 
 def fetch_signals(symbols: list[str]) -> pd.DataFrame:
     records = []
@@ -193,6 +203,9 @@ def run_swing_bot() -> list[str]:
                 "stop": float(r.get("stop_loss", 0.0) or 0.0),
                 "target": float(r.get("target_price", 0.0) or 0.0),
             }
+        elif action == "TRAIL_STOP":
+            if sym in open_positions:
+                open_positions[sym]["stop"] = float(r.get("stop_loss", open_positions[sym]["stop"]) or open_positions[sym]["stop"])
         elif action.startswith("SELL"):
             realized_pnl += float(r.get("realized_pnl", 0.0) or 0.0)
             open_positions.pop(sym, None)
@@ -203,6 +216,24 @@ def run_swing_bot() -> list[str]:
         for sym, pos in list(open_positions.items()):
             cur_px = float(price_map.get(sym, pos["entry"]))
             days_held = (now - pos["opened_at"]).days
+
+            # Breakeven trailing stop: lock in entry price once unrealized gain >= +3.0%
+            if pos["entry"] > 0 and cur_px >= pos["entry"] * 1.03 and pos["stop"] < pos["entry"]:
+                pos["stop"] = round(pos["entry"], 2)
+                save_trade({
+                    "timestamp_utc": now_str,
+                    "mode": mode,
+                    "action": "TRAIL_STOP",
+                    "symbol": sym,
+                    "shares": pos["shares"],
+                    "price": cur_px,
+                    "stop_loss": pos["stop"],
+                    "target_price": pos["target"],
+                    "realized_pnl": 0.0,
+                    "order_id": "SIM-TRAIL",
+                    "reason": f"Breakeven stop raised to {pos['stop']:.2f} (+3% gain reached)",
+                })
+                logs.append(f"[{now_str}] TRAIL_STOP {sym}: Stop raised to breakeven {pos['stop']:.2f} USD")
 
             exit_action = None
             reason = ""
@@ -259,10 +290,14 @@ def run_swing_bot() -> list[str]:
         px = float(row["close"])
         rsi = float(row["rsi14"])
         sma20 = float(row["sma20"])
+        sma50 = float(row.get("sma50", sma20))
         score = int(row["score"])
 
-        # Avoid buying overbought spikes (RSI >= 70); look for pullback/base near SMA20
-        if score >= 65 and 35.0 <= rsi < 70.0 and px <= sma20 * 1.03 and px > 0:
+        # Uptrend + pullback filter: Close & SMA20 above SMA50, RSI 35-70, within +3% of SMA20
+        d_earn = _days_to_earnings(sym)
+        if d_earn is not None and 0 <= d_earn <= 3:
+            continue
+        if score >= 65 and 35.0 <= rsi < 70.0 and px > sma50 and sma20 >= sma50 * 0.995 and px <= sma20 * 1.03 and px > 0:
             stop_px, target_px, shares = build_trade_plan(px, cfg)
             trade_cost = round(shares * px, 2)
             if shares >= 1 and trade_cost <= free_cap:

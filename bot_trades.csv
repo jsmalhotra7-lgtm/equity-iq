@@ -1,0 +1,3 @@
+timestamp_utc,mode,action,symbol,shares,price,stop_loss,target_price,realized_pnl,order_id,reason
+2026-12-03 09:19:33 UTC,SIM_MODE,BUY,AAPL,11,350.95,342.18,368.5,0.0,SIM-BUY,"Score 100, RSI 44.2, close 350.95 vs SMA20 351.22"
+2026-12-03 09:29:51 UTC,SIM_MODE,BUY,FPH.NZ,82,48.25,47.04,50.66,0.0,SIM-BUY,"Score 100, RSI 48.2, close 48.25 vs SMA20 48.63"
