@@ -1,68 +1,77 @@
-import os
 import json
+import os
 from datetime import datetime, timezone
-import pandas as pd
 import numpy as np
+import pandas as pd
 import yfinance as yf
-from equityiq.analysis import validate_prices, analyse_all, score_latest
 
-# Optional Alpaca execution (install `alpaca-py` when ready to connect broker)
 try:
     from alpaca.trading.client import TradingClient
-    from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest
-    from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+    from alpaca.trading.requests import MarketOrderRequest, StopLossRequest, TakeProfitRequest
     ALPACA_AVAILABLE = True
 except ImportError:
     ALPACA_AVAILABLE = False
 
-WATCHLIST = ["NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMD", "MU", "INTC"]
-STATE_FILE = "autonomous_state.json"
-TRADE_LOG_FILE = "autonomous_trades.csv"
+CONFIG_FILE = "bot_config.json"
+TRADES_FILE = "bot_trades.csv"
 
 DEFAULT_CONFIG = {
-    "enabled": True,                 # Master Kill Switch (set False to pause all new buys)
-    "paper_mode": True,              # True = Paper Trading ($0 real risk), False = Live Money
-    "allocated_capital": 5000.0,     # Total capital pot assigned to the bot
-    "risk_per_trade_pct": 0.75,      # Max % of allocated capital risked per stop-out
-    "max_position_pct": 20.0,        # Max % of allocated capital in one stock
-    "max_open_positions": 3,         # Max simultaneous holdings
-    "max_drawdown_pct": 4.0,         # Circuit breaker: pause bot if realized loss exceeds %
-    "min_score": 75,                 # Minimum opportunity score (0-100) to buy
-    "rsi_min": 40.0,
-    "rsi_max": 68.0,
-    "reward_risk_ratio": 2.2,        # Profit target = Entry + (Risk * 2.2)
+    "enabled": True,                 # False = pause new buys (kill switch)
+    "paper_mode": True,              # True = Paper/Sim only, False = Live Alpaca
+    "starting_capital_usd": 16000.0, # Starting capital allocation in USD
+    "watchlist": ["INTC", "META"],   # Swing rotation universe
+    "max_open_positions": 2,         # Max simultaneous positions
+    "max_position_pct": 25.0,        # Max $4,000 per trade on $16,000 capital
+    "risk_per_trade_pct": 1.0,       # Max $160 planned loss per stop-out
+    "profit_target_pct": 5.0,        # ~5% swing profit target
+    "stop_loss_pct": 2.5,            # Protective stop-loss % below entry
+    "max_hold_days": 10,             # Exit after 10 days if neither target nor stop hit
+    "max_drawdown_pct": 5.0,         # Pause new buys if realized loss reaches 5% ($800)
 }
+
+TRADE_COLS = [
+    "timestamp_utc",
+    "mode",
+    "action",
+    "symbol",
+    "shares",
+    "price",
+    "stop_loss",
+    "target_price",
+    "realized_pnl",
+    "order_id",
+    "reason",
+]
 
 
 def load_config() -> dict:
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        cfg = {**DEFAULT_CONFIG, **saved}
-        return cfg
-    with open(STATE_FILE, "w") as f:
+        return {**DEFAULT_CONFIG, **saved}
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(DEFAULT_CONFIG, f, indent=2)
     return DEFAULT_CONFIG.copy()
 
 
-def load_trade_log() -> pd.DataFrame:
-    cols = ["timestamp", "mode", "action", "symbol", "shares", "price", "stop_loss", "target_price", "pnl", "order_id", "reason"]
-    if os.path.exists(TRADE_LOG_FILE):
-        df = pd.read_csv(TRADE_LOG_FILE)
-        for c in cols:
-            if c not in df.columns:
-                df[c] = np.nan
-        return df[cols]
-    return pd.DataFrame(columns=cols)
+def load_trades() -> pd.DataFrame:
+    if os.path.exists(TRADES_FILE):
+        df = pd.read_csv(TRADES_FILE)
+        for col in TRADE_COLS:
+            if col not in df.columns:
+                df[col] = np.nan
+        return df[TRADE_COLS]
+    return pd.DataFrame(columns=TRADE_COLS)
 
 
-def append_trade_log(row: dict) -> None:
-    df = load_trade_log()
+def save_trade(row: dict) -> None:
+    df = load_trades()
     df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    df.to_csv(TRADE_LOG_FILE, index=False)
+    df.to_csv(TRADES_FILE, index=False)
 
 
-def get_broker_client(paper_mode: bool):
+def get_alpaca_client(paper_mode: bool):
     api_key = os.getenv("ALPACA_API_KEY", "").strip()
     secret_key = os.getenv("ALPACA_SECRET_KEY", "").strip()
     if ALPACA_AVAILABLE and api_key and secret_key:
@@ -70,142 +79,193 @@ def get_broker_client(paper_mode: bool):
     return None
 
 
-def fetch_watchlist_signals(symbols: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    rows = []
-    for sym in symbols:
-        hist = yf.Ticker(sym).history(period="6mo", auto_adjust=False)
-        if hist.empty:
+def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.rolling(window=period, min_periods=period).mean()
+    avg_loss = loss.rolling(window=period, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+def fetch_signals(symbols: list[str]) -> pd.DataFrame:
+    records = []
+    for raw_sym in symbols:
+        sym = str(raw_sym).upper().strip()
+        if not sym:
             continue
-        hist = hist.reset_index()
-        dcol = "Date" if "Date" in hist.columns else hist.columns[0]
-        for _, r in hist.iterrows():
-            rows.append({
-                "date": pd.to_datetime(r[dcol]).strftime("%Y-%m-%d"),
-                "symbol": sym,
-                "market": "US",
-                "close": round(float(r["Close"]), 2),
-                "volume": int(r["Volume"]) if pd.notna(r["Volume"]) else 0,
-            })
-    prices = validate_prices(pd.DataFrame(rows))
-    indicators = analyse_all(prices)
-    latest = score_latest(indicators)
-    return latest, indicators
+        hist = yf.Ticker(sym).history(period="6mo", auto_adjust=False)
+        if hist is None or hist.empty or len(hist) < 25:
+            continue
+        closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+        if len(closes) < 25:
+            continue
+
+        sma20 = closes.rolling(window=20, min_periods=20).mean()
+        sma50 = closes.rolling(window=50, min_periods=20).mean()
+        rsi14 = compute_rsi(closes, 14)
+        mom10 = closes.pct_change(10) * 100.0
+
+        last_px = round(float(closes.iloc[-1]), 2)
+        last_sma20 = float(sma20.iloc[-1]) if pd.notna(sma20.iloc[-1]) else last_px
+        last_sma50 = float(sma50.iloc[-1]) if pd.notna(sma50.iloc[-1]) else last_px
+        last_rsi = float(rsi14.iloc[-1]) if pd.notna(rsi14.iloc[-1]) else 50.0
+        last_mom10 = float(mom10.iloc[-1]) if pd.notna(mom10.iloc[-1]) else 0.0
+
+        # Simple swing score (0-100): favors non-overbought RSI (35-68) and constructive pullback/trend
+        score = 50
+        if 35.0 <= last_rsi <= 68.0:
+            score += 20
+        elif last_rsi > 72.0:
+            score -= 20
+        if last_px >= last_sma50 * 0.96:
+            score += 15
+        if last_px <= last_sma20 * 1.03:
+            score += 15
+
+        records.append({
+            "symbol": sym,
+            "close": last_px,
+            "sma20": round(last_sma20, 2),
+            "sma50": round(last_sma50, 2),
+            "rsi14": round(last_rsi, 1),
+            "mom10_pct": round(last_mom10, 2),
+            "score": int(max(0, min(100, score))),
+        })
+
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).sort_values("score", ascending=False).reset_index(drop=True)
 
 
-def compute_trade_levels(hist: pd.DataFrame, entry_px: float, cfg: dict) -> tuple[float, float, int]:
-    low20 = float(hist.tail(20)["close"].min())
-    std20 = float(hist["close"].pct_change().tail(20).std() or 0.02)
-    stop_px = round(max(min(low20 * 0.985, entry_px * (1.0 - max(0.03, std20 * 1.8))), entry_px * 0.92), 2)
-    if stop_px >= entry_px:
-        stop_px = round(entry_px * 0.95, 2)
+def build_trade_plan(entry_price: float, cfg: dict) -> tuple[float, float, int]:
+    stop_px = round(entry_price * (1.0 - float(cfg["stop_loss_pct"]) / 100.0), 2)
+    target_px = round(entry_price * (1.0 + float(cfg["profit_target_pct"]) / 100.0), 2)
 
-    risk_per_share = max(0.05, entry_px - stop_px)
-    target_px = round(entry_px + risk_per_share * float(cfg["reward_risk_ratio"]), 2)
+    risk_per_share = max(0.01, entry_price - stop_px)
+    cap = float(cfg["starting_capital_usd"])
+    max_risk_usd = cap * (float(cfg["risk_per_trade_pct"]) / 100.0)
+    max_pos_usd = cap * (float(cfg["max_position_pct"]) / 100.0)
 
-    cap = float(cfg["allocated_capital"])
-    max_risk_dollars = cap * (float(cfg["risk_per_trade_pct"]) / 100.0)
-    max_pos_dollars = cap * (float(cfg["max_position_pct"]) / 100.0)
-
-    shares_by_risk = int(max_risk_dollars / risk_per_share)
-    shares_by_alloc = int(max_pos_dollars / entry_px)
-    shares = max(0, min(shares_by_risk, shares_by_alloc))
+    shares_by_risk = int(max_risk_usd / risk_per_share)
+    shares_by_cap = int(max_pos_usd / entry_price)
+    shares = max(0, min(shares_by_risk, shares_by_cap))
     return stop_px, target_px, shares
 
 
-def run_autonomous_cycle() -> list[str]:
+def parse_timestamp(ts_str: str) -> datetime:
+    cleaned = str(ts_str).replace(" UTC", "").strip()
+    return datetime.fromisoformat(cleaned).replace(tzinfo=timezone.utc)
+
+
+def run_swing_bot() -> list[str]:
     cfg = load_config()
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    events = []
+    now = datetime.now(timezone.utc)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+    logs = []
 
     if not cfg.get("enabled", True):
-        return [f"[{now_str}] Kill Switch is OFF (enabled=false). No trades executed."]
+        return [f"[{now_str}] Bot is paused (enabled=false). No trades executed."]
 
-    broker = get_broker_client(bool(cfg.get("paper_mode", True)))
-    mode_label = ("ALPACA_PAPER" if cfg.get("paper_mode", True) else "ALPACA_LIVE") if broker else "SIM_LEDGER"
+    broker = get_alpaca_client(bool(cfg.get("paper_mode", True)))
+    mode = ("ALPACA_PAPER" if cfg.get("paper_mode", True) else "ALPACA_LIVE") if broker else "SIM_MODE"
 
-    latest, indicators = fetch_watchlist_signals(WATCHLIST)
-    px_map = latest.set_index("symbol")["close"].to_dict()
-    log_df = load_trade_log()
+    signals = fetch_signals(cfg.get("watchlist", DEFAULT_CONFIG["watchlist"]))
+    if signals.empty:
+        return [f"[{now_str}] Could not load market data for watchlist."]
 
-    # Calculate realized P&L and open positions from ledger (or live broker)
-    open_pos = {}
+    price_map = signals.set_index("symbol")["close"].to_dict()
+    trades = load_trades()
+
+    open_positions = {}
     realized_pnl = 0.0
-    for _, r in log_df.iterrows():
-        act = str(r["action"])
-        sym = str(r["symbol"])
-        if act == "BUY":
-            open_pos[sym] = {
-                "shares": int(r["shares"]),
-                "entry": float(r["price"]),
-                "stop": float(r["stop_loss"]),
-                "target": float(r["target_price"]),
+
+    for _, r in trades.iterrows():
+        action = str(r.get("action", "")).strip()
+        sym = str(r.get("symbol", "")).upper().strip()
+        if action == "BUY":
+            open_positions[sym] = {
+                "opened_at": parse_timestamp(str(r.get("timestamp_utc", now_str))),
+                "shares": int(float(r.get("shares", 0) or 0)),
+                "entry": float(r.get("price", 0.0) or 0.0),
+                "stop": float(r.get("stop_loss", 0.0) or 0.0),
+                "target": float(r.get("target_price", 0.0) or 0.0),
             }
-        elif act in ("SELL_STOP", "SELL_TARGET"):
-            realized_pnl += float(r.get("pnl", 0.0) or 0.0)
-            open_pos.pop(sym, None)
+        elif action.startswith("SELL"):
+            realized_pnl += float(r.get("realized_pnl", 0.0) or 0.0)
+            open_positions.pop(sym, None)
 
-    # 1. Monitor exits if running in local/cloud simulation mode (broker bracket orders handle exits automatically on Alpaca)
+    # 1. Check exits (stop-loss, +5% profit target, or 10-day max hold) in simulation mode
     if broker is None:
-        for sym, pos in list(open_pos.items()):
-            cur_px = float(px_map.get(sym, pos["entry"]))
-            if cur_px <= pos["stop"]:
+        max_hold_days = int(cfg.get("max_hold_days", 10))
+        for sym, pos in list(open_positions.items()):
+            cur_px = float(price_map.get(sym, pos["entry"]))
+            days_held = (now - pos["opened_at"]).days
+
+            exit_action = None
+            reason = ""
+            if pos["stop"] > 0 and cur_px <= pos["stop"]:
+                exit_action = "SELL_STOP"
+                reason = f"Stop-loss hit ({cur_px:.2f} <= {pos['stop']:.2f})"
+            elif pos["target"] > 0 and cur_px >= pos["target"]:
+                exit_action = "SELL_TARGET"
+                reason = f"Profit target hit ({cur_px:.2f} >= {pos['target']:.2f})"
+            elif days_held >= max_hold_days:
+                exit_action = "SELL_TIME_STOP"
+                reason = f"10-day max hold reached ({days_held}d >= {max_hold_days}d)"
+
+            if exit_action:
                 pnl = round((cur_px - pos["entry"]) * pos["shares"], 2)
                 realized_pnl += pnl
-                append_trade_log({
-                    "timestamp": now_str, "mode": mode_label, "action": "SELL_STOP",
-                    "symbol": sym, "shares": pos["shares"], "price": cur_px,
-                    "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl,
-                    "order_id": "SIM-STOP", "reason": f"Hit stop-loss {pos['stop']:.2f}",
+                save_trade({
+                    "timestamp_utc": now_str,
+                    "mode": mode,
+                    "action": exit_action,
+                    "symbol": sym,
+                    "shares": pos["shares"],
+                    "price": cur_px,
+                    "stop_loss": pos["stop"],
+                    "target_price": pos["target"],
+                    "realized_pnl": pnl,
+                    "order_id": "SIM-EXIT",
+                    "reason": reason,
                 })
-                del open_pos[sym]
-                events.append(f"🛑 Stopped out {sym} @ {cur_px:.2f} (P&L: {pnl:+.2f})")
-            elif cur_px >= pos["target"]:
-                pnl = round((cur_px - pos["entry"]) * pos["shares"], 2)
-                realized_pnl += pnl
-                append_trade_log({
-                    "timestamp": now_str, "mode": mode_label, "action": "SELL_TARGET",
-                    "symbol": sym, "shares": pos["shares"], "price": cur_px,
-                    "stop_loss": pos["stop"], "target_price": pos["target"], "pnl": pnl,
-                    "order_id": "SIM-TGT", "reason": f"Hit profit target {pos['target']:.2f}",
-                })
-                del open_pos[sym]
-                events.append(f"🎯 Profit target hit on {sym} @ {cur_px:.2f} (P&L: {pnl:+.2f})")
+                del open_positions[sym]
+                logs.append(f"[{now_str}] {exit_action} {pos['shares']} {sym} @ {cur_px:.2f} | P&L: {pnl:+.2f} USD ({reason})")
 
-    # 2. Drawdown Circuit Breaker
-    max_loss = -abs(float(cfg["allocated_capital"]) * (float(cfg["max_drawdown_pct"]) / 100.0))
-    if realized_pnl <= max_loss:
-        events.append(f"🔒 Circuit breaker active: Realized P&L ({realized_pnl:+.2f}) breached limit ({max_loss:+.2f}).")
-        return events
+    # 2. Drawdown circuit breaker
+    max_loss_usd = -abs(float(cfg["starting_capital_usd"]) * (float(cfg["max_drawdown_pct"]) / 100.0))
+    if realized_pnl <= max_loss_usd:
+        logs.append(f"[{now_str}] Circuit breaker active: Realized P&L {realized_pnl:+.2f} USD <= {max_loss_usd:+.2f} USD.")
+        return logs
 
-    # 3. Position Count & Available Budget Check
-    if broker is not None:
-        broker_positions = broker.get_all_positions()
-        active_symbols = {p.symbol for p in broker_positions}
-    else:
-        active_symbols = set(open_pos.keys())
+    # 3. Position cap & available budget check
+    active_syms = {p.symbol for p in broker.get_all_positions()} if broker is not None else set(open_positions.keys())
+    if len(active_syms) >= int(cfg["max_open_positions"]):
+        logs.append(f"[{now_str}] Max open positions ({len(active_syms)}/{cfg['max_open_positions']}) reached.")
+        return logs
 
-    if len(active_symbols) >= int(cfg["max_open_positions"]):
-        events.append(f"🛡️ Max open positions ({len(active_symbols)}/{cfg['max_open_positions']}) reached.")
-        return events
-
-    effective_cap = max(0.0, float(cfg["allocated_capital"]) + realized_pnl)
-    used_cap = sum(p["shares"] * p["entry"] for p in open_pos.values())
+    effective_cap = max(0.0, float(cfg["starting_capital_usd"]) + realized_pnl)
+    used_cap = sum(p["shares"] * p["entry"] for p in open_positions.values())
     free_cap = max(0.0, effective_cap - used_cap)
 
-    # 4. Scan top-ranked candidates and place 1 disciplined bracket order per cycle
-    for _, row in latest.sort_values("opportunity_score", ascending=False).iterrows():
+    # 4. Look for one qualifying swing entry per run
+    for _, row in signals.iterrows():
         sym = str(row["symbol"])
-        if sym in active_symbols:
+        if sym in active_syms:
             continue
-        score = int(row["opportunity_score"])
-        rsi = float(row["rsi14"]) if pd.notna(row["rsi14"]) else 50.0
         px = float(row["close"])
-        sma50 = float(row["sma50"]) if pd.notna(row["sma50"]) else px
+        rsi = float(row["rsi14"])
+        sma20 = float(row["sma20"])
+        score = int(row["score"])
 
-        if score >= int(cfg["min_score"]) and float(cfg["rsi_min"]) <= rsi <= float(cfg["rsi_max"]) and px > sma50:
-            hist = indicators[indicators["symbol"] == sym].sort_values("date")
-            stop_px, target_px, shares = compute_trade_levels(hist, px, cfg)
-            if shares >= 1 and (shares * px) <= free_cap:
+        # Avoid buying overbought spikes (RSI >= 70); look for pullback/base near SMA20
+        if score >= 65 and 35.0 <= rsi < 70.0 and px <= sma20 * 1.03 and px > 0:
+            stop_px, target_px, shares = build_trade_plan(px, cfg)
+            trade_cost = round(shares * px, 2)
+            if shares >= 1 and trade_cost <= free_cap:
                 order_id = "SIM-BUY"
                 if broker is not None:
                     req = MarketOrderRequest(
@@ -214,26 +274,36 @@ def run_autonomous_cycle() -> list[str]:
                         side=OrderSide.BUY,
                         time_in_force=TimeInForce.GTC,
                         order_class=OrderClass.BRACKET,
-                        take_profit=TakeProfitRequest(limit_price=target_px),
                         stop_loss=StopLossRequest(stop_price=stop_px),
+                        take_profit=TakeProfitRequest(limit_price=target_px),
                     )
                     order = broker.submit_order(req)
                     order_id = str(order.id)
 
-                append_trade_log({
-                    "timestamp": now_str, "mode": mode_label, "action": "BUY",
-                    "symbol": sym, "shares": shares, "price": px,
-                    "stop_loss": stop_px, "target_price": target_px, "pnl": 0.0,
-                    "order_id": order_id, "reason": f"Score {score}, RSI {rsi:.1f}, >SMA50",
+                save_trade({
+                    "timestamp_utc": now_str,
+                    "mode": mode,
+                    "action": "BUY",
+                    "symbol": sym,
+                    "shares": shares,
+                    "price": px,
+                    "stop_loss": stop_px,
+                    "target_price": target_px,
+                    "realized_pnl": 0.0,
+                    "order_id": order_id,
+                    "reason": f"Score {score}, RSI {rsi:.1f}, close {px:.2f} vs SMA20 {sma20:.2f}",
                 })
-                events.append(f"🤖 [{mode_label}] Bought {shares} {sym} @ {px:.2f} | Stop {stop_px:.2f} | Target {target_px:.2f}")
+                logs.append(
+                    f"[{now_str}] [{mode}] BUY {shares} {sym} @ {px:.2f} USD "
+                    f"| Stop {stop_px:.2f} | Target {target_px:.2f} | Cost {trade_cost:.2f} USD"
+                )
                 break
 
-    if not events:
-        events.append(f"[{now_str}] Scanned {len(latest)} symbols — no qualifying setup met all risk filters.")
-    return events
+    if not logs:
+        logs.append(f"[{now_str}] Checked {len(signals)} symbols — no entry met swing rules on this run.")
+    return logs
 
 
 if __name__ == "__main__":
-    for msg in run_autonomous_cycle():
-        print(msg)
+    for line in run_swing_bot():
+        print(line)
