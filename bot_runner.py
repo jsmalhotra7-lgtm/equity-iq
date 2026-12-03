@@ -20,7 +20,7 @@ DEFAULT_CONFIG = {
     "enabled": True,                 # False = pause new buys (kill switch)
     "paper_mode": True,              # True = Paper/Sim only, False = Live Alpaca
     "starting_capital_usd": 16000.0, # Starting capital allocation in USD
-    "watchlist": ["NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMD", "MU", "INTC", "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"],   # Swing rotation universe
+    "watchlist": ["NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMD", "MU", "INTC", "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"],
     "max_open_positions": 2,         # Max simultaneous positions
     "max_position_pct": 25.0,        # Max $4,000 per trade on $16,000 capital
     "risk_per_trade_pct": 1.0,       # Max $160 planned loss per stop-out
@@ -28,6 +28,7 @@ DEFAULT_CONFIG = {
     "stop_loss_pct": 2.5,            # Protective stop-loss % below entry
     "max_hold_days": 10,             # Exit after 10 days if neither target nor stop hit
     "max_drawdown_pct": 5.0,         # Pause new buys if realized loss reaches 5% ($800)
+    "overnight_test_mode": False,    # True = relaxed entry filter for live market testing
 }
 
 TRADE_COLS = [
@@ -100,13 +101,15 @@ def _days_to_earnings(sym: str):
         pass
     return None
 
+
 def fetch_signals(symbols: list[str]) -> pd.DataFrame:
     records = []
     for raw_sym in symbols:
         sym = str(raw_sym).upper().strip()
         if not sym:
             continue
-        hist = yf.Ticker(sym).history(period="6mo", auto_adjust=False)
+        ticker_obj = yf.Ticker(sym)
+        hist = ticker_obj.history(period="6mo", auto_adjust=False)
         if hist is None or hist.empty or len(hist) < 25:
             continue
         closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
@@ -119,12 +122,18 @@ def fetch_signals(symbols: list[str]) -> pd.DataFrame:
         mom10 = closes.pct_change(10) * 100.0
 
         last_px = round(float(closes.iloc[-1]), 2)
+        try:
+            live_tick = ticker_obj.fast_info.get("lastPrice")
+            if live_tick and float(live_tick) > 0:
+                last_px = round(float(live_tick), 2)
+        except Exception:
+            pass
+
         last_sma20 = float(sma20.iloc[-1]) if pd.notna(sma20.iloc[-1]) else last_px
         last_sma50 = float(sma50.iloc[-1]) if pd.notna(sma50.iloc[-1]) else last_px
         last_rsi = float(rsi14.iloc[-1]) if pd.notna(rsi14.iloc[-1]) else 50.0
         last_mom10 = float(mom10.iloc[-1]) if pd.notna(mom10.iloc[-1]) else 0.0
 
-        # Simple swing score (0-100): favors non-overbought RSI (35-68) and constructive pullback/trend
         score = 50
         if 35.0 <= last_rsi <= 68.0:
             score += 20
@@ -210,14 +219,14 @@ def run_swing_bot() -> list[str]:
             realized_pnl += float(r.get("realized_pnl", 0.0) or 0.0)
             open_positions.pop(sym, None)
 
-    # 1. Check exits (stop-loss, +5% profit target, or 10-day max hold) in simulation mode
+    # 1. Check exits in simulation mode
     if broker is None:
         max_hold_days = int(cfg.get("max_hold_days", 10))
         for sym, pos in list(open_positions.items()):
             cur_px = float(price_map.get(sym, pos["entry"]))
             days_held = (now - pos["opened_at"]).days
 
-            # Breakeven trailing stop: lock in entry price once unrealized gain >= +3.0%
+            # Breakeven trailing stop once unrealized gain >= +3.0%
             if pos["entry"] > 0 and cur_px >= pos["entry"] * 1.03 and pos["stop"] < pos["entry"]:
                 pos["stop"] = round(pos["entry"], 2)
                 save_trade({
@@ -282,7 +291,8 @@ def run_swing_bot() -> list[str]:
     used_cap = sum(p["shares"] * p["entry"] for p in open_positions.values())
     free_cap = max(0.0, effective_cap - used_cap)
 
-    # 4. Look for one qualifying swing entry per run
+    # 4. Look for one qualifying entry per run
+    test_mode = bool(cfg.get("overnight_test_mode", False))
     for _, row in signals.iterrows():
         sym = str(row["symbol"])
         if sym in active_syms:
@@ -293,11 +303,15 @@ def run_swing_bot() -> list[str]:
         sma50 = float(row.get("sma50", sma20))
         score = int(row["score"])
 
-        # Uptrend + pullback filter: Close & SMA20 above SMA50, RSI 35-70, within +3% of SMA20
         d_earn = _days_to_earnings(sym)
         if d_earn is not None and 0 <= d_earn <= 3:
             continue
-        if score >= 65 and 35.0 <= rsi < 70.0 and px > sma50 and sma20 >= sma50 * 0.995 and px <= sma20 * 1.03 and px > 0:
+
+        qualifies = (score >= 50 and px > 0) if test_mode else (
+            score >= 65 and 35.0 <= rsi < 70.0 and px > sma50 and sma20 >= sma50 * 0.995 and px <= sma20 * 1.03 and px > 0
+        )
+
+        if qualifies:
             stop_px, target_px, shares = build_trade_plan(px, cfg)
             trade_cost = round(shares * px, 2)
             if shares >= 1 and trade_cost <= free_cap:
@@ -326,7 +340,7 @@ def run_swing_bot() -> list[str]:
                     "target_price": target_px,
                     "realized_pnl": 0.0,
                     "order_id": order_id,
-                    "reason": f"Score {score}, RSI {rsi:.1f}, close {px:.2f} vs SMA20 {sma20:.2f}",
+                    "reason": f"Score {score}, RSI {rsi:.1f}, px {px:.2f} ({'TEST' if test_mode else 'SWING'})",
                 })
                 logs.append(
                     f"[{now_str}] [{mode}] BUY {shares} {sym} @ {px:.2f} USD "
@@ -335,7 +349,7 @@ def run_swing_bot() -> list[str]:
                 break
 
     if not logs:
-        logs.append(f"[{now_str}] Checked {len(signals)} symbols — no entry met swing rules on this run.")
+        logs.append(f"[{now_str}] Checked {len(signals)} symbols — no entry met rules on this run.")
     return logs
 
 
