@@ -29,6 +29,9 @@ jobs:
         run: |
           git config user.name "equity-iq-bot"
           git config user.email "bot@users.noreply.github.com"
+          touch bot_config.json bot_trades.csv
           git add bot_config.json bot_trades.csv
+          git diff --staged --quiet || git commit -m "Update swing bot logs"
+          git push bot_trades.csv
           git diff --staged --quiet || git commit -m "Update swing bot logs"
           git push
