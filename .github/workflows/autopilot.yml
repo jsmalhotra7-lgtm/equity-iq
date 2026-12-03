@@ -1,37 +1,23 @@
 name: EQUITY IQ Swing Bot
-
 on:
-  push:
-    branches: [main]
-  schedule:
-    - cron: "*/30 14-21 * * 1-5"
   workflow_dispatch:
-
+  schedule:
+    - cron: '*/30 * * * 1-5'
 permissions:
   contents: write
-
 jobs:
-  run-swing-bot:
+  run-bot:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install dependencies
-        run: pip install pandas numpy yfinance
-      - name: Run swing bot
-        env:
-          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
-          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
-        run: python bot_runner.py
-      - name: Save updated bot logs
+          python-version: '3.11'
+      - run: pip install streamlit pandas numpy yfinance
+      - run: python bot_runner.py
+      - name: Save updated trades
         run: |
-          git config user.name "equity-iq-bot"
+          git config user.name "Equity IQ Bot"
           git config user.email "bot@users.noreply.github.com"
-          touch bot_config.json bot_trades.csv
-          git add bot_config.json bot_trades.csv
-          git diff --staged --quiet || git commit -m "Update swing bot logs"
-          git push bot_trades.csv
-          git diff --staged --quiet || git commit -m "Update swing bot logs"
-          git push
+          git add bot_trades.csv
+          git diff --staged --quiet || (git commit -m "Auto-update bot trades" && git push)
