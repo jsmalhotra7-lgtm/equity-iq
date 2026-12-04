@@ -244,12 +244,12 @@ with tab_bot:
                 st.session_state["bot_status"] = ("ok", f"Closed {pos['shares']} {sym} @ {cur_px:.2f} (P&L: {pos_pnl:+.2f})")
                 st.rerun()
 
-    # Live Intraday Price Movement Chart
+  # Live Intraday Price Movement Chart (Auto-Zoomed Y-Axis)
     st.markdown("### 📈 Live Intraday Price Movement")
     chart_choices = list(dict.fromkeys(list(open_pos.keys()) + wl_symbols))
     c_pick, c_tf = st.columns([2, 1])
     selected_chart_sym = c_pick.selectbox("Select share to view live movement", chart_choices, index=0, key="live_chart_sym")
-    tf_choice = c_tf.selectbox("Chart timeframe", ["1 Day (1m live)", "5 Days (15m)", "1 Month (1h)"], index=1, key="live_chart_tf")
+    tf_choice = c_tf.selectbox("Chart timeframe", ["1 Day (1m live)", "5 Days (15m)", "1 Month (1h)"], index=0, key="live_chart_tf")
 
     tf_map = {
         "1 Day (1m live)": ("1d", "1m"),
@@ -259,7 +259,22 @@ with tab_bot:
     p_arg, i_arg = tf_map[tf_choice]
     chart_hist = yf.Ticker(selected_chart_sym).history(period=p_arg, interval=i_arg)
     if chart_hist is not None and not chart_hist.empty:
-        st.line_chart(chart_hist["Close"], height=260, use_container_width=True)
+        import altair as alt
+        plot_df = chart_hist.reset_index()
+        time_col = plot_df.columns[0]
+        ymin = float(plot_df["Close"].min()) * 0.998
+        ymax = float(plot_df["Close"].max()) * 1.002
+        line = (
+            alt.Chart(plot_df)
+            .mark_line(color="#00C805", strokeWidth=2.5)
+            .encode(
+                x=alt.X(f"{time_col}:T", title="Time"),
+                y=alt.Y("Close:Q", title="Price ($)", scale=alt.Scale(domain=[ymin, ymax])),
+                tooltip=[alt.Tooltip(f"{time_col}:T", title="Time"), alt.Tooltip("Close:Q", title="Price", format="$.2f")],
+            )
+            .properties(height=260)
+        )
+        st.altair_chart(line, use_container_width=True)
         last_bar = float(chart_hist["Close"].iloc[-1])
         first_bar = float(chart_hist["Open"].iloc[0])
         chg_pct = ((last_bar - first_bar) / first_bar * 100.0) if first_bar > 0 else 0.0
