@@ -302,4 +302,4 @@ with tab_bot:
 
             r4, r5, r6 = st.columns(3)
             new_stop_pct = r4.number_input("Initial Stop-Loss (%)", 0.5, 20.0, float(cfg.get("stop_loss_pct", 1.0)), 0.5)
-            new_target_pct = r5.number_input("Profit Target (%)", 0.5, 50.0, float(cfg.get("profit_target_pct", 2.
+            new_target_pct = r5.number_input("Profit Target (%)", 0.5, 50.0, float(cfg.get("profit_target_pct", 2.0)), 0.5)
