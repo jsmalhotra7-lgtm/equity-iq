@@ -398,6 +398,10 @@ with tab_research:
             return "NZ"
         if t.endswith(".AX"):
             return "AU"
+        if t.endswith("=F"):
+            return "COMMODITIES"
+        if t.endswith("=X"):
+            return "FOREX"
         return "US"
 
     def curr_sym(market: str) -> str:
