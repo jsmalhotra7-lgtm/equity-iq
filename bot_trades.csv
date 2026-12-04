@@ -5,3 +5,4 @@ timestamp_utc,mode,action,symbol,shares,price,stop_loss,target_price,realized_pn
 2026-12-04 01:53:59 UTC,SIM_MODE,SELL_STOP,AIA.NZ,434,9.13,9.13,9.31,-30.38,SIM-EXIT,Stop-loss hit (9.13 <= 9.13)
 2026-12-04 01:53:59 UTC,SIM_MODE,BUY,V,9,430.03,426.59,435.19,0.0,SIM-BUY,Scanner Score 100 | Day +1.42% | RSI 54.9
 2026-12-04 02:15:02 UTC,SIM_MODE,BUY,TSLA,9,424.65,421.25,429.75,0.0,SIM-BUY,Scanner Score 100 | Day +1.09% | RSI 60.8
+2026-12-04 04:40:44 UTC,SIM_MODE,TRAIL_STOP,FPH.NZ,82,48.98,48.25,50.66,0.0,SIM-TRAIL,Breakeven stop raised to 48.25
