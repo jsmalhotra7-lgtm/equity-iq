@@ -22,7 +22,9 @@ MARKET_UNIVERSE = [
     "INTC", "NFLX", "PLTR", "CRM", "ORCL", "QCOM", "UBER", "SHOP", "COIN", "SQ",
     "JPM", "V", "MA", "GS", "BAC", "XOM", "CVX", "LLY", "UNH", "WMT", "COST",
     "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"
-]
+]"FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ",
+    "GC=F", "SI=F", "CL=F", "HG=F",
+    "NZDUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X"
 
 DEFAULT_CONFIG = {
     "enabled": True,
