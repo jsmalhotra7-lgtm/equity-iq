@@ -17,22 +17,23 @@ CONFIG_FILE = "bot_config.json"
 TRADES_FILE = "bot_trades.csv"
 
 # Broad 36-stock liquid scanner universe (US Tech, AI, Consumer, Finance + NZX Leaders)
+# Broad 44-asset liquid scanner universe (US Tech, AI, Consumer, Finance + NZX Leaders + Commodities + Forex)
 MARKET_UNIVERSE = [
     "NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMZN", "TSLA", "AVGO", "AMD", "MU",
     "INTC", "NFLX", "PLTR", "CRM", "ORCL", "QCOM", "UBER", "SHOP", "COIN", "SQ",
     "JPM", "V", "MA", "GS", "BAC", "XOM", "CVX", "LLY", "UNH", "WMT", "COST",
-    "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"
-]"FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ",
+    "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ",
     "GC=F", "SI=F", "CL=F", "HG=F",
-    "NZDUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X"
+    "NZDUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X",
+]
 
 DEFAULT_CONFIG = {
     "enabled": True,
     "paper_mode": True,
     "starting_capital_usd": 16000.0,
     "watchlist": MARKET_UNIVERSE,
-    "max_open_positions": 5,
-    "max_position_pct": 20.0,
+    "max_open_positions": 99,
+    "max_position_pct": 10.0,
     "risk_per_trade_pct": 1.0,
     "profit_target_pct": 2.0,
     "stop_loss_pct": 1.0,
