@@ -28,7 +28,7 @@ with tab_bot:
         "enabled": True,
         "paper_mode": True,
         "starting_capital_usd": 16000.0,
-        "watchlist": ["NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMD", "MU", "INTC", "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"],
+        "watchlist":"NVDA, AAPL, MSFT, GOOGL, META, AMZN, TSLA, AVGO, AMD, MU, INTC, NFLX, PLTR, CRM, ORCL, QCOM, UBER, SHOP, COIN, SQ, JPM, V, MA, GS, BAC, XOM, CVX, LLY, UNH, WMT, COST, FPH.NZ, AIA.NZ, IFT.NZ, CEN.NZ, MFT.NZ",
         "max_open_positions": 2,
         "max_position_pct": 25.0,
         "risk_per_trade_pct": 1.0,
