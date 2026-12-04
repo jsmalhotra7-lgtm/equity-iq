@@ -15,7 +15,9 @@ MARKET_UNIVERSE_36 = [
     "NVDA", "AAPL", "MSFT", "GOOGL", "META", "AMZN", "TSLA", "AVGO", "AMD", "MU",
     "INTC", "NFLX", "PLTR", "CRM", "ORCL", "QCOM", "UBER", "SHOP", "COIN", "SQ",
     "JPM", "V", "MA", "GS", "BAC", "XOM", "CVX", "LLY", "UNH", "WMT", "COST",
-    "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ"
+    "FPH.NZ", "AIA.NZ", "IFT.NZ", "CEN.NZ", "MFT.NZ",
+    "GC=F", "SI=F", "CL=F", "HG=F",
+    "NZDUSD=X", "EURUSD=X", "GBPUSD=X", "USDJPY=X",
 ]
 DEFAULT_TICKERS_36 = ", ".join(MARKET_UNIVERSE_36)
 
@@ -27,7 +29,7 @@ def normalize_watchlist(raw_wl) -> list[str]:
         items = [str(s).strip().upper() for s in raw_wl if str(s).strip()]
     else:
         items = []
-    return items if len(items) >= 20 else MARKET_UNIVERSE_36.copy()
+    return items if len(items) >= 40 else MARKET_UNIVERSE_36.copy()
 
 
 tab_bot, tab_research = st.tabs(["🤖 Swing Bot & Portfolio", "🔍 Stock Check & Risk Guide"])
