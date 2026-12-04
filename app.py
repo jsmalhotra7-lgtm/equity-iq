@@ -303,3 +303,429 @@ with tab_bot:
             r4, r5, r6 = st.columns(3)
             new_stop_pct = r4.number_input("Initial Stop-Loss (%)", 0.5, 20.0, float(cfg.get("stop_loss_pct", 1.0)), 0.5)
             new_target_pct = r5.number_input("Profit Target (%)", 0.5, 50.0, float(cfg.get("profit_target_pct", 2.0)), 0.5)
+            new_pot = r6.number_input("Starting Pot (US$)", 1000.0, 1000000.0, starting_pot, 1000.0)
+
+            if st.form_submit_button("💾 Save Bot Rules"):
+                cfg["max_open_positions"] = int(new_max_pos)
+                cfg["max_position_pct"] = float(new_pos_pct)
+                cfg["max_hold_days"] = int(new_hold_days)
+                cfg["stop_loss_pct"] = float(new_stop_pct)
+                cfg["profit_target_pct"] = float(new_target_pct)
+                cfg["starting_capital_usd"] = float(new_pot)
+                cfg["watchlist"] = MARKET_UNIVERSE_44
+                cfg_path.write_text(json.dumps(cfg, indent=2))
+                st.success("Rules saved to bot_config.json.")
+                st.rerun()
+
+    # Stocks Scanner Table
+    stocks_only_df = st.session_state["wl_scan_df"][~st.session_state["wl_scan_df"]["Symbol"].str.endswith(("=F", "=X"), na=False)]
+    st.markdown(f"### 🔍 {len(stocks_only_df)}-Share Market Scanner (Live 1m Price + Uptrend Filter)")
+    st.dataframe(stocks_only_df, use_container_width=True, hide_index=True)
+
+    st.markdown("### 📰 Upcoming Catalysts & Latest Headlines (Open & Buy-Zone Stocks)")
+    focus_syms = list(dict.fromkeys(list(open_pos.keys()) + [
+        r["Symbol"] for _, r in stocks_only_df.iterrows()
+        if "BUY ZONE" in str(r.get("Signal", "")) or "Earnings Soon" in str(r.get("Signal", ""))
+    ]))[:5]
+    if not focus_syms:
+        focus_syms = ["V", "NVDA", "AAPL"]
+    seen_titles = set()
+    news_items = []
+    for fsym in focus_syms:
+        try:
+            raw_news = yf.Ticker(fsym).news or []
+            for item in raw_news[:2]:
+                content = item.get("content", item)
+                title = content.get("title") or item.get("title")
+                pub = (content.get("provider") or {}).get("displayName") or item.get("publisher") or ""
+                link = (content.get("canonicalUrl") or {}).get("url") or item.get("link") or ""
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    news_items.append((fsym, title, pub, link))
+        except Exception:
+            pass
+    if news_items:
+        for fsym, title, pub, link in news_items:
+            tag = f"**[{fsym}]**"
+            src = f" *({pub})*" if pub else ""
+            st.markdown(f"- {tag} [{title}]({link}){src}" if link else f"- {tag} {title}{src}")
+    else:
+        st.caption("Click **Refresh Live Prices** above to pull the latest headlines.")
+
+    # Trade History
+    if not trades_df.empty:
+        with st.expander("📜 Full Bot Trade History", expanded=False):
+            st.dataframe(trades_df.iloc[::-1], use_container_width=True, hide_index=True)
+
+    if auto_run:
+        time.sleep(60)
+        st.rerun()
+
+with tab_comm:
+    st.subheader("🥇 Commodities Live Desk (Gold, Silver, Crude Oil & Copper)")
+    comm_names = {
+        "GC=F": "Gold Futures (XAU/USD)",
+        "SI=F": "Silver Futures (XAG/USD)",
+        "CL=F": "WTI Crude Oil",
+        "HG=F": "Copper Futures",
+    }
+    df_all = st.session_state.get("wl_scan_df", pd.DataFrame())
+    comm_df = df_all[df_all["Symbol"].isin(comm_names.keys())].copy() if not df_all.empty else pd.DataFrame()
+
+    if not comm_df.empty:
+        comm_df.insert(1, "Commodity", comm_df["Symbol"].map(comm_names))
+        c_cols = st.columns(len(comm_df))
+        for idx, (_, r) in enumerate(comm_df.iterrows()):
+            c_cols[idx].metric(r["Commodity"], f"${r['Close']:,.2f}", r["Day %"])
+
+        st.markdown("#### 📈 Live Commodity Price Movement")
+        sel_comm = st.selectbox(
+            "Select commodity",
+            list(comm_names.keys()),
+            format_func=lambda s: f"{comm_names[s]} ({s})",
+            key="comm_chart_sym",
+        )
+        comm_hist = yf.Ticker(sel_comm).history(period="5d", interval="15m")
+        if comm_hist is not None and not comm_hist.empty:
+            import altair as alt
+            cdf = comm_hist.reset_index()
+            tcol = cdf.columns[0]
+            c_chart = (
+                alt.Chart(cdf)
+                .mark_line(color="#F59E0B", strokeWidth=2.5)
+                .encode(
+                    x=alt.X(f"{tcol}:T", title="Time"),
+                    y=alt.Y("Close:Q", title="Price ($)", scale=alt.Scale(domain=[float(cdf["Close"].min()) * 0.998, float(cdf["Close"].max()) * 1.002])),
+                    tooltip=[alt.Tooltip(f"{tcol}:T", title="Time"), alt.Tooltip("Close:Q", title="Price", format="$.2f")],
+                )
+                .properties(height=260)
+            )
+            st.altair_chart(c_chart, use_container_width=True)
+
+        st.dataframe(comm_df.drop(columns=["Next Earnings"], errors="ignore"), use_container_width=True, hide_index=True)
+    else:
+        st.info("Click **Refresh Live Prices** on the Swing Bot tab to load live Gold, Silver, Oil & Copper prices.")
+
+with tab_fx:
+    st.subheader("💱 Forex Live Desk (24-Hour Major Currency Pairs)")
+    fx_names = {
+        "NZDUSD=X": "NZD / USD (Kiwi Dollar)",
+        "EURUSD=X": "EUR / USD (Euro)",
+        "GBPUSD=X": "GBP / USD (British Pound)",
+        "USDJPY=X": "USD / JPY (Japanese Yen)",
+    }
+    df_all = st.session_state.get("wl_scan_df", pd.DataFrame())
+    fx_df = df_all[df_all["Symbol"].isin(fx_names.keys())].copy() if not df_all.empty else pd.DataFrame()
+
+    if not fx_df.empty:
+        fx_df.insert(1, "Currency Pair", fx_df["Symbol"].map(fx_names))
+        f_cols = st.columns(len(fx_df))
+        for idx, (_, r) in enumerate(fx_df.iterrows()):
+            fmt_px = f"{r['Close']:.2f}" if r["Symbol"] == "USDJPY=X" else f"{r['Close']:.4f}"
+            f_cols[idx].metric(r["Currency Pair"], fmt_px, r["Day %"])
+
+        st.markdown("#### 📈 Live Forex Pair Movement")
+        sel_fx = st.selectbox(
+            "Select currency pair",
+            list(fx_names.keys()),
+            format_func=lambda s: f"{fx_names[s]} ({s})",
+            key="fx_chart_sym",
+        )
+        fx_hist = yf.Ticker(sel_fx).history(period="5d", interval="15m")
+        if fx_hist is not None and not fx_hist.empty:
+            import altair as alt
+            fdf = fx_hist.reset_index()
+            tcol = fdf.columns[0]
+            f_chart = (
+                alt.Chart(fdf)
+                .mark_line(color="#3B82F6", strokeWidth=2.5)
+                .encode(
+                    x=alt.X(f"{tcol}:T", title="Time"),
+                    y=alt.Y("Close:Q", title="Rate", scale=alt.Scale(domain=[float(fdf["Close"].min()) * 0.999, float(fdf["Close"].max()) * 1.001])),
+                    tooltip=[alt.Tooltip(f"{tcol}:T", title="Time"), alt.Tooltip("Close:Q", title="Rate", format=".4f")],
+                )
+                .properties(height=260)
+            )
+            st.altair_chart(f_chart, use_container_width=True)
+
+        st.dataframe(fx_df.drop(columns=["Next Earnings"], errors="ignore"), use_container_width=True, hide_index=True)
+    else:
+        st.info("Click **Refresh Live Prices** on the Swing Bot tab to load live currency rates.")
+
+with tab_research:
+    st.caption("Risk-first market research, live demo & rules-based sandbox (educational simulation — not financial advice)")
+
+    DEFAULT_TICKERS = DEFAULT_TICKERS_44
+    JOURNAL_FILE = "trade_journal.csv"
+    DEMO_FILE = "demo_portfolio.csv"
+    AI_FILE = "ai_autopilot_log.csv"
+
+    JOURNAL_COLS = ["trade_date", "symbol", "side", "status", "shares", "entry_price", "stop_loss", "target_price", "exit_price", "fees_usd", "notes"]
+    DEMO_COLS = ["opened_at", "closed_at", "symbol", "market", "status", "shares", "entry_price", "stop_loss", "target_price", "exit_price", "pnl", "mode_note"]
+    AI_COLS = ["timestamp", "action", "symbol", "shares", "price", "stop_loss", "target_price", "pnl", "reason"]
+
+    def load_csv_safe(path: str, cols: list[str]) -> pd.DataFrame:
+        if os.path.exists(path):
+            df = pd.read_csv(path)
+            for c in cols:
+                if c not in df.columns:
+                    df[c] = np.nan
+            return df[cols]
+        return pd.DataFrame(columns=cols)
+
+    def save_csv_safe(df: pd.DataFrame, path: str) -> None:
+        df.to_csv(path, index=False)
+
+    def infer_market(ticker: str) -> str:
+        t = ticker.upper().strip()
+        if t.endswith(".NZ"):
+            return "NZ"
+        if t.endswith(".AX"):
+            return "AU"
+        if t.endswith("=F"):
+            return "COMMODITIES"
+        if t.endswith("=X"):
+            return "FOREX"
+        return "US"
+
+    def curr_sym(market: str) -> str:
+        m = str(market).upper().strip()
+        return "NZ$" if m == "NZ" else ("AU$" if m == "AU" else "US$")
+
+    def latest_daily_quote(t_obj: yf.Ticker, hist: pd.DataFrame) -> tuple[float, str]:
+        reg_px = round(float(hist["Close"].iloc[-1]), 4)
+        last_dt = str(pd.to_datetime(hist.iloc[-1]["Date"]).strftime("%Y-%m-%d")) if "Date" in hist.columns else "Latest"
+        try:
+            fi = getattr(t_obj, "fast_info", None)
+            lp = fi.get("lastPrice") if hasattr(fi, "get") else getattr(fi, "last_price", None)
+            if lp is not None and float(lp) > 0:
+                return round(float(lp), 4), f"Market Feed ({last_dt})"
+        except Exception:
+            pass
+        return reg_px, f"Daily Close ({last_dt})"
+
+    @st.cache_data(ttl=300, show_spinner=False)
+    def fetch_history(ticker_list: list[str], period: str = "1y") -> tuple[pd.DataFrame, dict]:
+        rows, meta = [], {}
+        for raw_s in ticker_list:
+            s = raw_s.upper().strip()
+            if not s:
+                continue
+            t_obj = yf.Ticker(s)
+            hist = t_obj.history(period=period, auto_adjust=False)
+            if hist.empty:
+                continue
+            hist = hist.reset_index()
+            dcol = "Date" if "Date" in hist.columns else hist.columns[0]
+            clean = s.replace(".NZ", "").replace(".AX", "")
+            mkt = infer_market(s)
+            reg_px = round(float(hist["Close"].iloc[-1]), 4)
+            live_px, tag = latest_daily_quote(t_obj, hist.rename(columns={dcol: "Date"}))
+            meta[clean] = {"yahoo": s, "market": mkt, "curr": curr_sym(mkt), "reg": reg_px, "live": live_px, "tag": tag}
+            for i, r in hist.iterrows():
+                val = live_px if i == len(hist) - 1 else round(float(r["Close"]), 4)
+                rows.append({"date": pd.to_datetime(r[dcol]).strftime("%Y-%m-%d"), "symbol": clean, "market": mkt, "close": val, "volume": int(r["Volume"]) if pd.notna(r["Volume"]) else 0})
+        return pd.DataFrame(rows), meta
+
+    @st.cache_data(ttl=900, show_spinner=False)
+    def fetch_company(yahoo_sym: str) -> dict:
+        t = yf.Ticker(yahoo_sym)
+        info = {}
+        try:
+            info = t.info or {}
+        except Exception:
+            pass
+
+        headlines = []
+        try:
+            for item in (t.news or [])[:5]:
+                content = item.get("content", item)
+                title = content.get("title") or item.get("title")
+                pub = ""
+                if isinstance(content.get("provider"), dict):
+                    pub = content["provider"].get("displayName", "")
+                elif item.get("publisher"):
+                    pub = item.get("publisher", "")
+                if title:
+                    headlines.append(f"{title} ({pub})" if pub else title)
+        except Exception:
+            pass
+
+        return {
+            "name": info.get("shortName") or info.get("longName") or yahoo_sym,
+            "sector": info.get("sector", "N/A"),
+            "pe": info.get("trailingPE"),
+            "fwd_pe": info.get("forwardPE"),
+            "rev_growth": info.get("revenueGrowth"),
+            "margin": info.get("profitMargins"),
+            "dte": info.get("debtToEquity"),
+            "rec": str(info.get("recommendationKey", "none")).upper(),
+            "target": info.get("targetMeanPrice"),
+            "low52": info.get("fiftyTwoWeekLow"),
+            "high52": info.get("fiftyTwoWeekHigh"),
+            "headlines": headlines,
+        }
+
+    def health_badge(comp: dict) -> tuple[str, str]:
+        pts = 0
+        if comp.get("margin") is not None and comp["margin"] > 0.12:
+            pts += 1
+        if comp.get("rev_growth") is not None and comp["rev_growth"] > 0.05:
+            pts += 1
+        if comp.get("dte") is None or comp["dte"] < 120:
+            pts += 1
+        if pts >= 3:
+            return "🟢 Strong & Profitable", "Healthy profits, growing sales, and manageable debt."
+        if pts == 2:
+            return "🟡 Steady Business", "Solid core business with moderate growth or debt."
+        return "🟠 Higher Risk", "Tighter margins or higher debt—keep position size small."
+
+    def build_plan(hist: pd.DataFrame, row: pd.Series, comp: dict, curr: str, cap: float = 16000.0, risk_pct: float = 0.75, max_pct: float = 15.0) -> dict:
+        close = float(row["close"])
+        sma20 = float(row["sma20"]) if pd.notna(row["sma20"]) else close
+        sma50 = float(row["sma50"]) if pd.notna(row["sma50"]) else close
+        rsi = float(row["rsi14"]) if pd.notna(row["rsi14"]) else 50.0
+        score = int(row["opportunity_score"])
+        low20 = float(hist.tail(20)["close"].min())
+        std20 = float(hist["close"].pct_change().tail(20).std() or 0.02)
+
+        flags = []
+        if rsi >= 70:
+            flags.append(f"Anti-Hype Warning: Price jumped fast recently (RSI {rsi:.0f}). Avoid chasing spikes.")
+        if close < sma50:
+            flags.append(f"Trend Warning: Price ({curr}{close:.2f}) is below 50-day average ({curr}{sma50:.2f}).")
+
+        if close > sma20 and close > sma50 and rsi < 70:
+            stance, timing = "🟢 GOOD TO BUY", "🟢 Good Entry Zone"
+            buy_lo, buy_hi = round(max(sma20 * 0.99, close * 0.975), 4), round(close * 1.005, 4)
+        elif rsi >= 70:
+            stance, timing = "🟡 WAIT FOR DIP", "🟡 Too Expensive Today"
+            buy_lo, buy_hi = round(sma20 * 0.985, 4), round(sma20 * 1.01, 4)
+        else:
+            stance, timing = "🟡 WAIT FOR TREND", "🟡 Caution / Watch"
+            buy_lo, buy_hi = round(min(sma20, sma50) * 0.98, 4), round(min(sma20, sma50) * 1.00, 4)
+        if buy_lo > buy_hi:
+            buy_lo, buy_hi = buy_hi, buy_lo
+
+        mid = round((buy_lo + buy_hi) / 2.0, 4)
+        stop = round(max(min(low20 * 0.985, mid - close * std20 * 1.8), mid * 0.90), 4)
+        if stop >= mid:
+            stop = round(mid * 0.95, 4)
+
+        risk_sh = max(0.0005, mid - stop)
+        t_lo = round(mid + risk_sh * 2.0, 4)
+        t_hi = round(mid + risk_sh * 3.0, 4)
+        if comp.get("target") and float(comp["target"]) > mid * 1.03:
+            t_lo = round(min(t_lo, float(comp["target"])), 4)
+            t_hi = round(max(t_hi, float(comp["target"])), 4)
+
+        shs = max(0, min(int((cap * risk_pct / 100.0) / risk_sh), int((cap * max_pct / 100.0) / mid)))
+        rr = round((t_lo - mid) / risk_sh, 2)
+
+        notes = [
+            f"Trend: Close {curr}{close:.2f} vs SMA20 {curr}{sma20:.2f} & SMA50 {curr}{sma50:.2f}.",
+            f"Momentum (RSI): {rsi:.1f}." + (f" YoY Sales Growth: {comp['rev_growth']*100:.1f}%." if comp.get("rev_growth") is not None else ""),
+        ]
+        if comp.get("target"):
+            notes.append(f"Analyst Avg Target: {curr}{float(comp['target']):.2f} ({comp.get('rec', 'N/A')}).")
+
+        return {"stance": stance, "timing": timing, "score": score, "buy_lo": buy_lo, "buy_hi": buy_hi, "mid": mid, "stop": stop, "sell_lo": t_lo, "sell_hi": t_hi, "shares": shs, "rr": rr, "notes": notes, "flags": flags}
+
+    @st.cache_data
+    def load_sample():
+        return pd.read_csv("sample_prices.csv")
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("1. Market Data Source")
+    data_mode = st.sidebar.radio("Data mode", ["Real Market Data (Auto)", "Upload CSV File", "Built-in Sample"], index=0)
+
+    raw, meta = pd.DataFrame(), {}
+    if data_mode == "Real Market Data (Auto)":
+        t_text = st.sidebar.text_area("Watchlist symbols", value=DEFAULT_TICKERS, height=110)
+        period = st.sidebar.selectbox("History window", ["6mo", "1y", "2y"], index=1)
+        if st.sidebar.button("🔄 Refresh / Fetch Market Data", type="primary"):
+            st.cache_data.clear()
+        with st.spinner("Fetching market data..."):
+            raw, meta = fetch_history([x.strip() for x in t_text.split(",") if x.strip()], period=period)
+        if raw.empty:
+            st.error("Could not fetch market data right now.")
+            st.stop()
+    elif data_mode == "Upload CSV File":
+        up = st.sidebar.file_uploader("Upload CSV", type=["csv"])
+        if up is None:
+            st.info("Upload a CSV file on the left.")
+            st.stop()
+        raw = pd.read_csv(up)
+    else:
+        raw = load_sample()
+
+    prices = validate_prices(raw)
+    indicators = analyse_all(prices)
+    latest = score_latest(indicators)
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("2. Filter Market")
+    mkt_choice = st.sidebar.selectbox("Market", ["All markets"] + sorted(prices["market"].unique().tolist()))
+    view = latest if mkt_choice == "All markets" else latest[latest["market"] == mkt_choice]
+    symbols = sorted(view["symbol"].unique().tolist())
+    if not symbols:
+        st.info("No symbols in this market.")
+        st.stop()
+
+    st.warning("Educational & practice tool only—not personalised financial advice. Always protect capital with a stop-loss and test in demo before using real money.")
+    bt1, bt2, bt3 = st.tabs(["1. Buy / Stop / Sell Guide", "2. Top Ready Shares", "3. Practice Journal"])
+
+    with bt1:
+        c_sel, c_btn = st.columns([2, 1])
+        chosen = c_sel.selectbox("Choose an asset", symbols, key="b_sym")
+        c_btn.write("")
+        c_btn.write("")
+        if c_btn.button("✨ Check Safety & Price Guide", type="primary", use_container_width=True):
+            st.session_state["b_run"] = chosen
+
+        hist = indicators[indicators["symbol"] == chosen].sort_values("date")
+        row = latest[latest["symbol"] == chosen].iloc[0]
+        mkt = str(row["market"])
+        curr = curr_sym(mkt)
+        ysym = meta.get(chosen, {}).get("yahoo", f"{chosen}.NZ" if mkt == "NZ" else chosen)
+        feed_lbl = meta.get(chosen, {}).get("tag", "Market Feed")
+
+        comp = fetch_company(ysym)
+        plan = build_plan(hist, row, comp, curr=curr)
+        h_badge, h_desc = health_badge(comp)
+
+        st.markdown(f"### {comp['name']} ({ysym}) — {mkt}")
+        st.caption(f"Sector: {comp['sector']} • Reference Price: {curr}{row['close']:.4f} ({feed_lbl})")
+        for fl in plan["flags"]:
+            st.warning(f"🛡️ {fl}")
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("1. Asset Health", h_badge)
+        k2.metric("2. Price Timing", plan["timing"])
+        k3.metric("3. Action", plan["stance"])
+        st.caption(h_desc)
+
+        p1, p2, p3 = st.columns(3)
+        p1.metric("🟢 Buy Price Range", f"{curr}{plan['buy_lo']:.4f} – {curr}{plan['buy_hi']:.4f}")
+        p2.metric("🛑 Safety Exit (Stop-Loss)", f"{curr}{plan['stop']:.4f}")
+        p3.metric("🎯 Profit Sell Target", f"{curr}{plan['sell_lo']:.4f} – {curr}{plan['sell_hi']:.4f}")
+
+        st.markdown("#### 😴 'Sleep-Well-At-Night' Dollar Risk Preview")
+        test_amt = st.slider(f"Test investment amount ({curr})", 200, 5000, 1000, 100)
+        shs = int(test_amt / plan["mid"])
+        cost = round(shs * plan["mid"], 2)
+        max_loss = round(shs * max(0.0001, plan["mid"] - plan["stop"]), 2)
+        est_gain = round(shs * max(0.0001, plan["sell_lo"] - plan["mid"]), 2)
+        r1, r2, r3 = st.columns(3)
+        r1.metric("Units / Shares to Buy", f"{shs}", f"Total: {curr}{cost:,.2f}")
+        r2.metric("Worst-Case Risk (if Stop Hits)", f"-{curr}{max_loss:,.2f}")
+        r3.metric("Target Reward (if Target Hits)", f"+{curr}{est_gain:,.2f}")
+
+    with bt2:
+        st.subheader("Top Ready Assets Across Watchlist")
+        st.dataframe(view.sort_values("opportunity_score", ascending=False)[["symbol", "market", "close", "sma20", "sma50", "rsi14", "opportunity_score"]], use_container_width=True, hide_index=True)
+
+    with bt3:
+        st.subheader("Practice Journal")
+        j_df = load_csv_safe(JOURNAL_FILE, JOURNAL_COLS)
+        st.dataframe(j_df, use_container_width=True, hide_index=True)
