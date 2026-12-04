@@ -308,7 +308,25 @@ with tab_bot:
                 cfg_path.write_text(json.dumps(cfg, indent=2))
                 st.success("Rules saved to bot_config.json.")
                 st.rerun()
-
+# Dedicated Commodities & Forex Live Desk
+    st.markdown("### 🥇 Commodities & 💱 Forex Live Market Desk (24-Hour Movers)")
+    df_all_scan = st.session_state["wl_scan_df"]
+    fx_comm_df = df_all_scan[df_all_scan["Symbol"].str.endswith(("=F", "=X"), na=False)].copy()
+    if not fx_comm_df.empty:
+        name_map = {
+            "GC=F": "Gold Futures (XAU)",
+            "SI=F": "Silver Futures (XAG)",
+            "CL=F": "WTI Crude Oil",
+            "HG=F": "Copper Futures",
+            "NZDUSD=X": "NZD / USD",
+            "EURUSD=X": "EUR / USD",
+            "GBPUSD=X": "GBP / USD",
+            "USDJPY=X": "USD / JPY",
+        }
+        fx_comm_df.insert(1, "Asset Name", fx_comm_df["Symbol"].map(name_map).fillna(fx_comm_df["Symbol"]))
+        st.dataframe(fx_comm_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("Click **Refresh Live Prices** above to load live Gold, Oil, and Forex rates.")
     # 36-Symbol Watchlist Scanner
     st.markdown(f"### 🔍 {len(wl_symbols)}-Symbol Market Scanner (Live 1m Price + Uptrend Filter)")
     st.dataframe(st.session_state["wl_scan_df"], use_container_width=True, hide_index=True)
