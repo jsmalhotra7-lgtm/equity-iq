@@ -32,7 +32,12 @@ def normalize_watchlist(raw_wl) -> list[str]:
     return items if len(items) >= 40 else MARKET_UNIVERSE_36.copy()
 
 
-tab_bot, tab_research = st.tabs(["🤖 Swing Bot & Portfolio", "🔍 Stock Check & Risk Guide"])
+tab_bot, tab_comm, tab_fx, tab_research = st.tabs([
+    "🤖 Swing Bot & Portfolio",
+    "🥇 Commodities",
+    "💱 Forex",
+    "🔍 Stock Check & Risk Guide",
+])
 
 with tab_bot:
     import subprocess, sys, json, time
