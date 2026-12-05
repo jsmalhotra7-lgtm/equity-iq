@@ -592,7 +592,7 @@ with tab_ai:
             with st.chat_message(role):
                 st.markdown(content)
                 
-    with tab_research:
+   with tab_research:
     st.caption("Risk-first market research, live demo & rules-based sandbox (educational simulation — not financial advice)")
 
     DEFAULT_TICKERS = DEFAULT_TICKERS_44
