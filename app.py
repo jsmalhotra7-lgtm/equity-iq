@@ -591,7 +591,6 @@ with tab_ai:
         for role, content in st.session_state["ai_chat_history"][-6:]:
             with st.chat_message(role):
                 st.markdown(content)
-                with tab_research:
     with tab_research:
     st.caption("Risk-first market research, live demo & rules-based sandbox (educational simulation — not financial advice)")
 
