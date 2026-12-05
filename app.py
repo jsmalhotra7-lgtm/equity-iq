@@ -179,47 +179,8 @@ with tab_bot:
 
     live_prices = st.session_state.get("wl_px_map", {})
 
-    # Reconstruct Open Positions & P&L from bot_trades.csv
+    # Reconstruct Open Positions, Cash Adjustments & P&L from bot_trades.csv
     starting_pot = float(cfg.get("starting_capital_usd", 16000.0))
-    open_pos = {}
-    realized_pnl = 0.0
-    trades_df = pd.DataFrame()
-
-    if trades_path.exists() and trades_path.stat().st_size > 0:
-        trades_df = pd.read_csv(trades_path)
-        for _, r in trades_df.iterrows():
-            act = str(r.get("action", "")).strip()
-            sym = str(r.get("symbol", "")).upper().strip()
-            if act == "BUY":
-                open_pos[sym] = {
-                    "symbol": sym,
-                    "shares": int(float(r.get("shares", 0) or 0)),
-                    "entry": float(r.get("price", 0.0) or 0.0),
-                    "stop": float(r.get("stop_loss", 0.0) or 0.0),
-                    "target": float(r.get("target_price", 0.0) or 0.0),
-                    "opened": str(r.get("timestamp_utc", "")),
-                }
-            elif act == "TRAIL_STOP" and sym in open_pos:
-                open_pos[sym]["stop"] = float(r.get("stop_loss", open_pos[sym]["stop"]) or open_pos[sym]["stop"])
-            elif act.startswith("SELL"):
-                realized_pnl += float(r.get("realized_pnl", 0.0) or 0.0)
-                open_pos.pop(sym, None)
-
-    invested_cost = sum(p["shares"] * p["entry"] for p in open_pos.values())
-    unrealized_pnl = sum((live_prices.get(sym, p["entry"]) - p["entry"]) * p["shares"] for sym, p in open_pos.items())
-    available_cash = starting_pot + realized_pnl - invested_cost
-    total_equity = available_cash + invested_cost + unrealized_pnl
-
-    max_pos_cfg = int(cfg.get("max_open_positions", 99))
-    max_pos_label = "∞" if max_pos_cfg >= 50 else str(max_pos_cfg)
-
-    # Top Portfolio Metrics
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Equity", f"${total_equity:,.2f}", f"{(realized_pnl + unrealized_pnl):+.2f} Total P&L")
-    m2.metric("Available Cash", f"${available_cash:,.2f}")
-    m3.metric("Open Positions", f"{len(open_pos)} / {max_pos_label}", f"{unrealized_pnl:+.2f} Open P&L")
-    m4.metric("Bot Status", "ACTIVE" if cfg.get("enabled", True) else "PAUSED", "44-Asset Live Scanner")
-starting_pot = float(cfg.get("starting_capital_usd", 16000.0))
     open_pos = {}
     realized_pnl = 0.0
     cash_adjustments = 0.0
@@ -251,7 +212,49 @@ starting_pot = float(cfg.get("starting_capital_usd", 16000.0))
     unrealized_pnl = sum((live_prices.get(sym, p["entry"]) - p["entry"]) * p["shares"] for sym, p in open_pos.items())
     available_cash = starting_pot + cash_adjustments + realized_pnl - invested_cost
     total_equity = available_cash + invested_cost + unrealized_pnl
-    # Live Open Positions Panel with Manual Close Button
+
+    max_pos_cfg = int(cfg.get("max_open_positions", 99))
+    max_pos_label = "∞" if max_pos_cfg >= 50 else str(max_pos_cfg)
+
+    # Top Portfolio Metrics
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Equity", f"${total_equity:,.2f}", f"{(realized_pnl + unrealized_pnl):+.2f} Total P&L")
+    m2.metric("Available Cash", f"${available_cash:,.2f}")
+    m3.metric("Open Positions", f"{len(open_pos)} / {max_pos_label}", f"{unrealized_pnl:+.2f} Open P&L")
+    m4.metric("Bot Status", "ACTIVE" if cfg.get("enabled", True) else "PAUSED", "44-Asset Live Scanner")
+
+    # Deposit / Withdraw Cash Control
+    with st.expander("💵 Add or Subtract Funds (Deposit / Withdraw Cash)", expanded=False):
+        c_amt, c_add, c_sub = st.columns([2, 1, 1])
+        adj_amount = c_amt.number_input("Amount (US$)", min_value=10.0, max_value=1000000.0, value=1000.0, step=100.0, key="cash_adj_input")
+        if c_add.button("➕ Add Funds", use_container_width=True):
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            row_add = pd.DataFrame([{
+                "timestamp_utc": now_str, "mode": "SIM_MODE", "action": "CASH_ADJUST",
+                "symbol": "CASH", "shares": 0, "price": 0.0, "stop_loss": 0.0, "target_price": 0.0,
+                "realized_pnl": round(float(adj_amount), 2), "order_id": "SIM-DEPOSIT",
+                "reason": f"Deposited +${adj_amount:,.2f}",
+            }])
+            updated_df = pd.concat([trades_df, row_add], ignore_index=True) if not trades_df.empty else row_add
+            updated_df.to_csv(trades_path, index=False)
+            st.session_state["bot_status"] = ("ok", f"Added +US${adj_amount:,.2f} to Available Cash.")
+            st.rerun()
+        if c_sub.button("➖ Subtract Funds", use_container_width=True):
+            if adj_amount > available_cash:
+                st.error(f"Cannot subtract ${adj_amount:,.2f} — only ${available_cash:,.2f} in Available Cash.")
+            else:
+                now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                row_sub = pd.DataFrame([{
+                    "timestamp_utc": now_str, "mode": "SIM_MODE", "action": "CASH_ADJUST",
+                    "symbol": "CASH", "shares": 0, "price": 0.0, "stop_loss": 0.0, "target_price": 0.0,
+                    "realized_pnl": round(-float(adj_amount), 2), "order_id": "SIM-WITHDRAW",
+                    "reason": f"Withdrew -${adj_amount:,.2f}",
+                }])
+                updated_df = pd.concat([trades_df, row_sub], ignore_index=True) if not trades_df.empty else row_sub
+                updated_df.to_csv(trades_path, index=False)
+                st.session_state["bot_status"] = ("ok", f"Subtracted -US${adj_amount:,.2f} from Available Cash.")
+                st.rerun()
+                # Live Open Positions Panel with Manual Close Button
     st.markdown("### 📌 Open Positions")
     if not open_pos:
         st.info("No open positions right now. Click **Run Bot Now** to scan all 44 assets.")
@@ -386,7 +389,7 @@ starting_pot = float(cfg.get("starting_capital_usd", 16000.0))
 
     # Trade History
     if not trades_df.empty:
-        with st.expander("📜 Full Bot Trade History", expanded=False):
+        with st.expander("📜 Full Bot Trade & Cash History", expanded=False):
             st.dataframe(trades_df.iloc[::-1], use_container_width=True, hide_index=True)
 
     if auto_run:
@@ -484,7 +487,111 @@ with tab_fx:
     else:
         st.info("Click **Refresh Live Prices** on the Swing Bot tab to load live currency rates.")
 
-with tab_research:
+with tab_ai:
+    st.subheader("💬 AI Share, Commodity & Forex Analyst")
+    st.caption("Select any asset to get an instant plain-English breakdown of its trend, risk levels, news, and your current position.")
+
+    ai_col1, ai_col2 = st.columns([1.4, 2.6])
+    with ai_col1:
+        ai_sym = st.selectbox("Choose asset to discuss", wl_symbols, index=0, key="ai_discuss_sym")
+        custom_sym = st.text_input("Or type any Yahoo ticker (e.g. PLTR, BTC-USD)", value="", key="ai_custom_sym").strip().upper()
+        target_sym = custom_sym if custom_sym else ai_sym
+
+        quick_q = st.radio(
+            "What do you want to know?",
+            [
+                "Full Plain-English Verdict (Buy, Hold, or Skip?)",
+                "Why is it moving today & what are the risks?",
+                "How should I size a safe position on this?",
+                "Ask my own custom question below",
+            ],
+            key="ai_quick_q",
+        )
+
+    with ai_col2:
+        if "ai_chat_history" not in st.session_state:
+            st.session_state["ai_chat_history"] = []
+
+        user_prompt = st.chat_input(f"Ask anything about {target_sym} (e.g. 'Is {target_sym} safe to buy right now?')")
+        ask_btn = st.button(f"🧠 Analyze {target_sym} Now", type="primary")
+
+        if ask_btn or user_prompt:
+            question_text = user_prompt if user_prompt else quick_q
+            st.session_state["ai_chat_history"].append(("user", f"**[{target_sym}]** {question_text}"))
+
+            t_live = yf.Ticker(target_sym)
+            h_data = t_live.history(period="4mo")
+            if h_data is None or h_data.empty:
+                reply = f"I couldn't fetch market data for **{target_sym}**. Double-check the ticker symbol (for NZX add `.NZ`, for Forex add `=X`)."
+            else:
+                closes = h_data["Close"].dropna()
+                cur_p = float(closes.iloc[-1])
+                s20 = float(closes.rolling(20).mean().iloc[-1]) if len(closes) >= 20 else cur_p
+                s50 = float(closes.rolling(50).mean().iloc[-1]) if len(closes) >= 50 else s20
+                diff = closes.diff()
+                rs = diff.clip(lower=0).rolling(14).mean() / (-diff.clip(upper=0)).rolling(14).mean().replace(0, np.nan)
+                rsi_v = float((100 - (100 / (1 + rs))).iloc[-1]) if len(closes) >= 15 else 50.0
+                high_20 = float(h_data["High"].tail(20).max())
+                low_20 = float(h_data["Low"].tail(20).min())
+
+                headlines = []
+                for item in (t_live.news or [])[:3]:
+                    c = item.get("content", item)
+                    ttl = c.get("title") or item.get("title")
+                    if ttl:
+                        headlines.append(ttl)
+
+                pos_note = "You do **not** currently hold an open position in this asset."
+                if target_sym in open_pos:
+                    p_info = open_pos[target_sym]
+                    u_pnl = (cur_p - p_info["entry"]) * p_info["shares"]
+                    pos_note = f"You currently hold **{p_info['shares']} units** from **${p_info['entry']:.2f}** (Unrealized P&L: **{u_pnl:+.2f}**, Stop: **${p_info['stop']:.2f}**, Target: **${p_info['target']:.2f}**)."
+
+                trend_status = "🟢 Bullish Uptrend (Price > SMA20 > SMA50)" if (cur_p > s20 and s20 >= s50) else ("🟡 Mixed / Pullback" if cur_p > s50 else "🔴 Downtrend (Below 50-Day Average)")
+                rsi_note = "Overbought (>70 — avoid chasing)" if rsi_v >= 70 else ("Oversold (<35 — potential bounce)" if rsi_v <= 35 else "Healthy neutral momentum (35–69)")
+                stop_sug = round(max(low_20 * 0.99, cur_p * 0.985), 4)
+                tgt_sug = round(cur_p + (cur_p - stop_sug) * 2.0, 4)
+
+                gemini_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
+                if gemini_key:
+                    try:
+                        import urllib.request
+                        ctx_prompt = (
+                            f"You are Equity IQ's concise trading mentor. Answer the user's question about {target_sym}.\n"
+                            f"Live Data: Price={cur_p:.4f}, SMA20={s20:.4f}, SMA50={s50:.4f}, RSI14={rsi_v:.1f}, "
+                            f"20d Range={low_20:.4f}-{high_20:.4f}, Trend={trend_status}.\n"
+                            f"Portfolio Status: {pos_note}\nHeadlines: {headlines}\n"
+                            f"User Question: {question_text}\nKeep it practical, plain-English, and risk-first."
+                        )
+                        req_body = json.dumps({"contents": [{"parts": [{"text": ctx_prompt}]}]}).encode("utf-8")
+                        req = urllib.request.Request(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}",
+                            data=req_body,
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            resp_json = json.loads(resp.read().decode("utf-8"))
+                            reply = resp_json["candidates"][0]["content"]["parts"][0]["text"]
+                    except Exception:
+                        gemini_key = ""
+
+                if not gemini_key:
+                    news_bullets = "\n".join([f"  - {h}" for h in headlines]) if headlines else "  - No major breaking headlines returned."
+                    reply = (
+                        f"### 📊 Live Breakdown for **{target_sym}** (`${cur_p:,.4f}`)\n"
+                        f"- **Trend & Momentum:** {trend_status} | **RSI14:** `{rsi_v:.1f}` ({rsi_note})\n"
+                        f"- **Key Levels:** 20-Day Support `${low_20:,.4f}` • 20-Day Resistance `${high_20:,.4f}` • SMA20 `${s20:,.4f}` • SMA50 `${s50:,.4f}`\n"
+                        f"- **Your Position:** {pos_note}\n"
+                        f"- **Suggested Risk Plan:** Entry near `${cur_p:,.4f}` | Stop-Loss `${stop_sug:,.4f}` | 2:1 Target `${tgt_sug:,.4f}`\n"
+                        f"- **Latest Catalysts:**\n{news_bullets}"
+                    )
+
+            st.session_state["ai_chat_history"].append(("assistant", reply))
+
+        for role, content in st.session_state["ai_chat_history"][-6:]:
+            with st.chat_message(role):
+                st.markdown(content)
+                with tab_research:
     st.caption("Risk-first market research, live demo & rules-based sandbox (educational simulation — not financial advice)")
 
     DEFAULT_TICKERS = DEFAULT_TICKERS_44
