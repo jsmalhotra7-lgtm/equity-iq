@@ -219,7 +219,38 @@ with tab_bot:
     m2.metric("Available Cash", f"${available_cash:,.2f}")
     m3.metric("Open Positions", f"{len(open_pos)} / {max_pos_label}", f"{unrealized_pnl:+.2f} Open P&L")
     m4.metric("Bot Status", "ACTIVE" if cfg.get("enabled", True) else "PAUSED", "44-Asset Live Scanner")
+starting_pot = float(cfg.get("starting_capital_usd", 16000.0))
+    open_pos = {}
+    realized_pnl = 0.0
+    cash_adjustments = 0.0
+    trades_df = pd.DataFrame()
 
+    if trades_path.exists() and trades_path.stat().st_size > 0:
+        trades_df = pd.read_csv(trades_path)
+        for _, r in trades_df.iterrows():
+            act = str(r.get("action", "")).strip()
+            sym = str(r.get("symbol", "")).upper().strip()
+            if act == "CASH_ADJUST":
+                cash_adjustments += float(r.get("realized_pnl", 0.0) or 0.0)
+            elif act == "BUY":
+                open_pos[sym] = {
+                    "symbol": sym,
+                    "shares": int(float(r.get("shares", 0) or 0)),
+                    "entry": float(r.get("price", 0.0) or 0.0),
+                    "stop": float(r.get("stop_loss", 0.0) or 0.0),
+                    "target": float(r.get("target_price", 0.0) or 0.0),
+                    "opened": str(r.get("timestamp_utc", "")),
+                }
+            elif act == "TRAIL_STOP" and sym in open_pos:
+                open_pos[sym]["stop"] = float(r.get("stop_loss", open_pos[sym]["stop"]) or open_pos[sym]["stop"])
+            elif act.startswith("SELL"):
+                realized_pnl += float(r.get("realized_pnl", 0.0) or 0.0)
+                open_pos.pop(sym, None)
+
+    invested_cost = sum(p["shares"] * p["entry"] for p in open_pos.values())
+    unrealized_pnl = sum((live_prices.get(sym, p["entry"]) - p["entry"]) * p["shares"] for sym, p in open_pos.items())
+    available_cash = starting_pot + cash_adjustments + realized_pnl - invested_cost
+    total_equity = available_cash + invested_cost + unrealized_pnl
     # Live Open Positions Panel with Manual Close Button
     st.markdown("### 📌 Open Positions")
     if not open_pos:
